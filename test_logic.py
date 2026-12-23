@@ -79,6 +79,19 @@ for buruk in ("bukan json", "[]", "{}", '{"uuids": {}}'):
     except ValueError:
         cek(f"sesi buruk ditolak {buruk[:12]}", True)
 
+cek("username dari nama file",
+    eng.username_from_filename("FatimaLaylaAria899.json")
+    == "FatimaLaylaAria899")
+cek("username dari path + .JSON",
+    eng.username_from_filename("/tmp/AvaVictoriaMila309.JSON")
+    == "AvaVictoriaMila309")
+cek("username file kosong", eng.username_from_filename("") == ""
+    and eng.username_from_filename(None) == "")
+sesi3 = eng.parse_session_json(json.dumps(
+    {"username": "dari_json",
+     "authorization_data": {"sessionid": "dummy3"}}))
+cek("username dari isi JSON", sesi3["username"] == "dari_json")
+
 # rolling cap
 now = time.time()
 hist = [now - 60 * i for i in range(10)]          # 10 dalam 1 jam

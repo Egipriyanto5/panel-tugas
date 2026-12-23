@@ -150,6 +150,8 @@ def parse_session_json(teks):
     if not sessionid:
         raise ValueError("sessionid tidak ketemu di JSON")
     ds = auth.get("ds_user_id") or cookies.get("ds_user_id") or ""
+    username = (root.get("username") or auth.get("username")
+                or cookies.get("username") or "")
     device = {}
     if isinstance(root.get("uuids"), dict) and root["uuids"]:
         device["uuids"] = root["uuids"]
@@ -162,9 +164,20 @@ def parse_session_json(teks):
         "csrftoken": str(cookies.get("csrftoken") or ""),
         "auth_token": str(auth.get("auth_token") or ""),
         "mid": str(cookies.get("mid") or root.get("mid") or ""),
+        "username": str(username).strip().lstrip("@"),
         "settings": root,
         "device": device,
     }
+
+
+def username_from_filename(filename):
+    """Username IG dari nama file sesi: 'FatimaLaylaAria899.json'
+    -> 'FatimaLaylaAria899' (case persis, ekstensi .json dibuang)."""
+    nama = str(filename or "").strip().replace("\\", "/")
+    nama = nama.rsplit("/", 1)[-1].strip()
+    if nama.lower().endswith(".json"):
+        nama = nama[:-5]
+    return nama.strip().lstrip("@")
 
 
 def merge_tasks(follow_rows, like_rows):

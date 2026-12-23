@@ -208,13 +208,15 @@ style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
 <p class="sub" style="margin:0 0 10px">Buat akun yang sesinya sudah
 ada di Termux / HP. Tanpa login password, sesi langsung dipakai.
 Jangan jalankan akun yang sama di HP dan VPS bersamaan.</p>
-<label>Username IG (tanpa @)<input id="i_user" autocomplete="off">
-</label>
+<label>Username IG (tanpa @; kosongkan saja kalau pilih file,
+otomatis dari nama file)<input id="i_user" autocomplete="off"
+placeholder="otomatis dari nama file .json"></label>
 <label style="margin-top:10px">Tempel isi file session JSON
 <textarea id="i_json" placeholder="tempel session JSON di sini">
 </textarea></label>
 <label style="margin-top:10px">Atau pilih file session .json
-<input id="i_file" type="file" accept=".json,application/json">
+<input id="i_file" type="file" accept=".json,application/json"
+onchange="sesiFileDipilih(this)">
 </label>
 <label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
 door/token/kd; boleh kosong, pasang belakangan)
@@ -381,6 +383,11 @@ async function tambahAkun(){
  await post("/api/tambah",body);
  btn.disabled=false;btn.textContent="LOGIN + TAMBAH AKUN";
 }
+function sesiFileDipilih(inp){
+ const f=inp.files[0];if(!f)return;
+ document.getElementById("i_user").value=
+  f.name.replace(/[.]json$/i,"");
+}
 async function importSesi(){
  const btn=document.getElementById("i_btn");
  const f=document.getElementById("i_file").files[0];
@@ -390,6 +397,7 @@ async function importSesi(){
   "Tempel session JSON atau pilih file .json dulu.";return}
  btn.disabled=true;btn.textContent="IMPORT...";
  const body={username:document.getElementById("i_user").value.trim(),
+  filename:f?f.name:"",
   text:teks,
   cookie:document.getElementById("i_cookie").value.trim()};
  document.getElementById("i_json").value="";
@@ -722,18 +730,23 @@ def import_sesi(engine, body):
     logged or echoed back.
     """
     username = (body.get("username") or "").strip().lstrip("@")
+    if not username:
+        username = eng.username_from_filename(body.get("filename"))
     teks = body.get("text") or ""
     cookie = (body.get("cookie") or "").strip()
-    if not username:
-        return "Isi username dulu."
     if not teks.strip():
         return "Tempel session JSON atau pilih file .json dulu."
     try:
         sesi = eng.parse_session_json(teks)
     except ValueError as e:
         msg = f"Import sesi GAGAL: {e}."
-        record_event(f"[{username}] {msg}")
+        record_event(f"[{username or '?'}] {msg}")
         return msg
+    if not username:
+        username = sesi.get("username") or ""
+    if not username:
+        return ("Isi username dulu, atau pilih file .json biar "
+                "username otomatis dari nama file.")
     teks = ""
     store = engine.store
     a = store.find(username)
