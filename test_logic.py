@@ -762,6 +762,54 @@ with tempfile.TemporaryDirectory() as td:
     cek("import mempertahankan wallet override lokal",
         st.settings["wd_wallet"] == WALLET_DUMMY)
 
+# perbaiki sesi mati: import session IG saja, cookie lama tetap,
+# akun otomatis coba lagi; UI Riwayat + badge/tombol PERBAIKI SESI
+import dashboard as dash
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account({
+        "nama": "sesiMati1", "sessionid": "sesi-lama",
+        "cookie_token": "token-lama", "cookie_kd": "kd-lama",
+        "cookie_door": "new", "sesi_mati": True})
+    acc["_rt"] = {"status": "SESI MATI", "target": "-",
+                  "info": "LoginRequired", "jeda_sampai": 0,
+                  "macet_count": 0}
+    st.accounts.append(acc)
+    st.save()
+    mulai = []
+
+    class FakeEngine:
+        store = st
+
+        def start_account(self, nama):
+            mulai.append(nama)
+            return f"{nama} mulai jalan."
+
+        def pasang_cookie(self, a, cookie):
+            raise AssertionError("cookie kosong tidak boleh dipasang")
+
+    msg = dash.import_sesi(FakeEngine(), {
+        "username": "sesiMati1", "cookie": "",
+        "text": json.dumps({"authorization_data": {
+            "sessionid": "sesi-baru", "ds_user_id": 777},
+            "cookies": {"csrftoken": "csrf-baru"}})})
+    cek("perbaiki sesi: cookie pr.social lama dipertahankan",
+        acc["cookie_token"] == "token-lama"
+        and acc["cookie_kd"] == "kd-lama"
+        and acc["sessionid"] == "sesi-baru"
+        and acc["sesi_mati"] is False
+        and eng.account_state(acc) == "LENGKAP")
+    cek("perbaiki sesi: status reset + otomatis coba lagi",
+        acc["_rt"]["status"] == "antri" and mulai == ["sesiMati1"]
+        and "Otomatis coba lagi" in msg
+        and "cookie pr.social lama tetap dipakai" in msg)
+cek("UI Riwayat + PERBAIKI SESI + badge SESI MATI",
+    "<h2>Riwayat</h2>" in dash.DASH_HTML
+    and "Kejadian terakhir" not in dash.DASH_HTML
+    and "PERBAIKI SESI" in dash.DASH_HTML
+    and "sesibadge" in dash.DASH_HTML
+    and "perbaikiSesi" in dash.DASH_HTML)
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

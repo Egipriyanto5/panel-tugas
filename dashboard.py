@@ -190,6 +190,9 @@ border:1px solid rgba(255,255,255,.09)}
 .st.antri{color:#5EB1F2;background:rgba(94,177,242,.12);border-color:rgba(94,177,242,.35)}
 .st.macet,.st.STOP,.st.ERROR,.st.SESI{color:#FF7A7A;background:rgba(255,90,90,.13);border-color:rgba(255,90,90,.38)}
 .st.dimatikan{color:#93A4B8}
+.sesibadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:.5px;color:#fff;background:linear-gradient(135deg,#E5484D,#B4232A);box-shadow:0 6px 16px rgba(229,72,77,.35)}
+.card.sesimati{border-color:rgba(229,72,77,.55)}
+.cardbtns .repair{background:linear-gradient(135deg,#FFD166,#FFB84D);color:#2A1D00;border:0}
 .wdbadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;
 font-size:11px;font-weight:900;letter-spacing:.5px;color:#2A1D00;
 background:linear-gradient(135deg,#FFD166,#FFB84D);
@@ -329,10 +332,13 @@ saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit
 <button class="save" id="t_btn" onclick="tambahAkun()"
 style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
 </div>
-<div class="settings"><h2>Import Sesi (instagrapi JSON)</h2>
-<p class="sub" style="margin:0 0 10px">Buat akun yang sesinya sudah
-ada di Termux / HP. Tanpa login password, sesi langsung dipakai.
-Jangan jalankan akun yang sama di HP dan VPS bersamaan.</p>
+<div class="settings" id="import_sesi_box"><h2>Import Sesi (instagrapi JSON)</h2>
+<p class="sub" style="margin:0 0 10px">Buat akun baru dan buat
+memperbaiki akun SESI MATI / IG terblokir: cukup import session IG
+baru, cookie pr.social lama tetap dipakai (kolom cookie kosongkan
+saja). Tanpa login password. Sesudah import, akun otomatis coba
+jalan lagi. Jangan jalankan akun yang sama di HP dan VPS
+bersamaan.</p>
 <label>Username IG (tanpa @; kosongkan saja kalau pilih file,
 otomatis dari nama file)<input id="i_user" autocomplete="off"
 placeholder="otomatis dari nama file .json"></label>
@@ -344,7 +350,8 @@ placeholder="otomatis dari nama file .json"></label>
 onchange="sesiFileDipilih(this)">
 </label>
 <label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
-door/token/kd; boleh kosong, pasang belakangan)
+door/token/kd; KOSONGKAN kalau memperbaiki sesi mati, cookie lama
+tetap dipakai)
 <textarea id="i_cookie"></textarea></label>
 <p class="warn">File session JSON itu akses login akun. Jangan
 dikirim ke siapa pun, jangan di-screenshot isinya.</p>
@@ -377,8 +384,8 @@ accept=".json,application/json"></label>
 <div id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
 <button class="save" onclick="exportWdLog()">EXPORT LOG WD
 (download JSON, wallet tersamar)</button></div>
-<div class="settings"><h2>Kejadian terakhir</h2>
-<div id="events"><div class="ev">Belum ada kejadian.</div></div></div>
+<div class="settings"><h2>Riwayat</h2>
+<div id="events"><div class="ev">Belum ada riwayat.</div></div></div>
 <div class="settings"><h2>Setting</h2><div class="grid">
 <label>Paralel akun<input id="s_paralel" type="number" min="1" max="50">
 </label>
@@ -491,7 +498,8 @@ async function refresh(){
    const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
    const active=["follow","like","kerja","login"].includes(a.status);
    const wd=a.balance!=null&&a.balance>0.10;
-   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}">
+   const sesiMati=a.state==="SESI MATI"||a.status==="SESI MATI";
+   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}">
     <div class="row"><div class="avatar"
      style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
      </div><div class="name">${esc(a.nama)}</div>
@@ -500,10 +508,12 @@ async function refresh(){
     <div class="prog">${a.tugas}/${a.max_hari}</div>
     <div class="meta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"}
      ${jeda} • <span class="bal">${bal}</span></div>
+    ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
     ${wd?'<span class="wdbadge">SIAP WD</span>':""}
     <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
     ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
     <div class="cardbtns">
+     ${sesiMati?`<button class="repair" onclick="perbaikiSesi('${esc(a.nama)}')">🔧 PERBAIKI SESI</button>`:""}
      ${!a.enabled
       ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ JALANKAN AKUN</button>`
       :["STOP","ERROR","SELESAI"].includes(a.status)
@@ -522,7 +532,7 @@ async function refresh(){
   ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{
    const t=new Date(e.time*1000).toLocaleTimeString("id-ID");
    return `<div class="ev"><span class="dot"></span><b>${t}</b><span>${esc(e.text)}</span></div>`}).join("")
-   :'<div class="ev">Belum ada kejadian.</div>';
+   :'<div class="ev">Belum ada riwayat.</div>';
  }catch(e){}
 }
 let wdLogData=null,wdFilterStatus="semua";
@@ -620,6 +630,17 @@ function sesiFileDipilih(inp){
  const f=inp.files[0];if(!f)return;
  document.getElementById("i_user").value=
   f.name.replace(/[.]json$/i,"");
+}
+function perbaikiSesi(nama){
+ document.getElementById("i_user").value=nama;
+ document.getElementById("i_cookie").value="";
+ document.getElementById("msg").textContent=
+  "Perbaiki sesi "+nama+": pilih file session IG baru (atau tempel "+
+  "JSON-nya), cookie kosongkan saja biar cookie pr.social lama "+
+  "tetap dipakai, lalu tekan IMPORT SESI. Akun otomatis coba lagi.";
+ document.getElementById("import_sesi_box")
+  .scrollIntoView({behavior:"smooth",block:"start"});
+ setTimeout(()=>document.getElementById("i_file").focus(),400);
 }
 async function importSesi(){
  const btn=document.getElementById("i_btn");
@@ -1038,6 +1059,11 @@ def import_sesi(engine, body):
     teks = ""
     store = engine.store
     a = store.find(username)
+    akun_lama = a is not None
+    was_sesi_mati = bool(a and (a.get("sesi_mati")
+                         or (a.get("_rt") or {}).get("status")
+                         == "SESI MATI"))
+    was_enabled = bool(a and a.get("enabled", True) is not False)
     if a is None:
         a = eng.normalize_account({"nama": username})
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
@@ -1060,18 +1086,30 @@ def import_sesi(engine, body):
         dev.update(sesi["device"])
         a["device"] = dev
     a["sesi_mati"] = False
+    rt = a.setdefault("_rt", {"status": "antri", "target": "-",
+                              "info": "", "jeda_sampai": 0,
+                              "macet_count": 0})
+    if rt.get("status") in ("SESI MATI", "STOP", "ERROR", "macet"):
+        rt.update(status="antri", info="", macet_count=0,
+                  jeda_sampai=0)
     store.save()
+    # Cookie kosong = cookie pr.social lama dipertahankan apa
+    # adanya (tidak ditimpa); hanya cookie terisi yang dipasang.
     if cookie:
         hasil = engine.pasang_cookie(a, cookie)
         msg = f"Sesi {a['nama']} tersimpan. {hasil}"
-        if hasil.startswith("OK"):
-            msg += " Status LENGKAP, tekan JALANKAN."
     elif eng.account_state(a) == "LENGKAP":
-        msg = (f"Sesi {a['nama']} tersimpan, sudah LENGKAP. "
-               "Tekan JALANKAN.")
+        msg = (f"Sesi {a['nama']} tersimpan, cookie pr.social lama "
+               "tetap dipakai, status LENGKAP.")
     else:
         msg = (f"Sesi {a['nama']} tersimpan, BELUM COOKIE. Tekan "
                "tombol Pasang/Ganti Cookie di kartunya.")
+    # Perbaikan sesi (akun lama / sesi mati / akun menyala):
+    # langsung coba lagi tanpa nunggu tombol COBA LAGI.
+    if eng.account_state(a) == "LENGKAP" and \
+            (was_sesi_mati or was_enabled or akun_lama):
+        hasil_jalan = engine.start_account(a["nama"])
+        msg += f" Otomatis coba lagi: {hasil_jalan}"
     record_event(msg)
     return msg
 

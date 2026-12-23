@@ -167,6 +167,12 @@ Telegram diisi).
    SEMUA** ditekan, sampai kamu nyalakan lagi dari kartunya.
    Akun berstatus STOP (action block/suspend) punya tombol
    **COBA LAGI** buat mencoba lagi setelah istirahat.
+   Akun **SESI MATI** (sesi IG mati/terblokir) ditandai badge
+   merah di kartunya dan punya tombol **PERBAIKI SESI**: form
+   Import Sesi terbuka dengan username terisi, cukup pilih file
+   session IG baru, kolom cookie kosongkan saja (cookie pr.social
+   lama tetap dipakai), tekan **IMPORT SESI** — akun otomatis
+   coba jalan lagi tanpa tombol tambahan.
    Tombol lain di kartu: **GANTI IP** (ganti IP proxy sticky akun
    itu saja kalau IP-nya lagi jelek, mis. error koneksi berulang;
    akun lain tidak berubah, akunnya di-restart biar IP baru
@@ -174,12 +180,12 @@ Telegram diisi).
    Error 429 (Too Many Requests) dan error koneksi proxy
    (mis. `ClientConnectionError`/SSL) sekarang otomatis ganti IP
    sendiri lalu retry tugas yang sama, maksimal 3x per tugas;
-   catatannya muncul di Kejadian terakhir. Action block
+   catatannya muncul di Riwayat. Action block
    (`FeedbackRequired`) dan challenge tetap STOP/istirahat,
    tidak ikut ganti IP.
 6. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
    memasukkan file backup dari aplikasi HP / VPS lain.
-7. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,
+7. **Riwayat** di bawah: catatan suspend, sesi mati,
    macet, laporan tiap jam.
 8. **Proxy Instagram (residential)** di bagian Setting: IP VPS
    (datacenter) sering kena rate-limit Instagram (error 429
@@ -203,7 +209,7 @@ Telegram diisi).
    (jumlah dibulatkan ke bawah ke sen), tanpa tombol manual.
    Dicek tiap balance diperbarui, sesudah tugas, tiap **CEK**,
    dan berkala tiap 5 menit; hasilnya (jumlah + ID withdrawal,
-   wallet tersamar) muncul di Kejadian terakhir dan tercatat
+   wallet tersamar) muncul di Riwayat dan tercatat
    permanen di bagian **Log Withdraw** terpisah (file
    `data/wd-log.json`, maks 500 catatan): ada total terkirim
    hari ini + total semua, filter Terkirim/Sudah diajukan/
