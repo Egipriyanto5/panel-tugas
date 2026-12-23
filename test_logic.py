@@ -365,7 +365,7 @@ with tempfile.TemporaryDirectory() as td:
         and eng.parse_cooldown_wait({"wait": 45000}) == 50
         and eng.parse_cooldown_wait({}) == 365
         and eng.parse_cooldown_wait({"wait_sec": 1}) == 35)
-    # throttle claim: penuh beruntun berhenti di 8, jeda 4s antar claim
+    # throttle claim: penuh beruntun berhenti di 8, jeda 5s antar claim
     acc["enabled"] = True
     acc["history"] = []
     acc["queue"] = []
@@ -392,8 +392,26 @@ with tempfile.TemporaryDirectory() as td:
     e._jalan_isi(acc, e.generation)
     e._sleep = tidur_asli
     cek("claim penuh di-throttle: maks 8 start lalu istirahat",
-        len(starts3) == 8 and tidur.count(4) == 7
+        len(starts3) == 8 and tidur.count(5) >= 7
         and acc["queue"] == [])
+    # pacing submit: jeda minimal 5s per akun, 1s global (Egi:
+    # nembak tugas tidak bisa beruntun, jeda submit minimal 5s)
+    cek("next_submit_slot: akun 5s, global 1s, bebas kalau lama",
+        eng.next_submit_slot(100.0, 100.0, 101.0) == 105.0
+        and eng.next_submit_slot(None, 100.0, 100.5) == 101.0
+        and eng.next_submit_slot(100.0, 90.0, 200.0) == 200.0
+        and eng.SUBMIT_GAP >= 5)
+    e.submit_last.clear()
+    e.submit_global = 0.0
+    tidur.clear()
+    e._pace_submit(acc, e.generation)          # pertama: langsung
+    e._pace_submit(acc, e.generation)          # kedua: tunggu ~5s
+    lain = dict(acc, nama="tes2")
+    e._pace_submit(lain, e.generation)         # akun lain: global
+    cek("pace submit: beruntun ditahan >=5s, akun lain kena global",
+        len(tidur) == 2 and 4.5 < tidur[0] <= 5.0
+        and 5.5 < tidur[1] <= 6.0
+        and e.submit_last["tes2"] - e.submit_last["tes1"] >= 1.0)
 
 
 # proxy sticky per akun (format DataImpulse sama kayak app Android)

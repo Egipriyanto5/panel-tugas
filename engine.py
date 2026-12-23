@@ -263,6 +263,24 @@ def _parse_waktu(v):
     return dt.timestamp()
 
 
+# pr.social submit pacing (Egi, 24 Des): task submits must not
+# fire back-to-back -- minimum 5s between submits per account
+# (/start claim and /api-check submit both count), plus a 1s
+# global gap so 18 parallel accounts cannot burst-submit in the
+# same second. Rapid submits trigger the per-account COOLDOWN.
+SUBMIT_GAP = 5.0
+GLOBAL_SUBMIT_GAP = 1.0
+
+
+def next_submit_slot(last_akun, last_global, now):
+    """Earliest allowed submit time given the account's last
+    submit, the global last submit, and now (monotonic secs)."""
+    return max(now,
+               (last_akun or 0) + SUBMIT_GAP if last_akun else now,
+               (last_global or 0) + GLOBAL_SUBMIT_GAP
+               if last_global else now)
+
+
 def parse_cooldown_wait(r, default=360, now=None):
     """Seconds to wait from a /start COOLDOWN response, +5s buffer.
 
@@ -782,6 +800,8 @@ class Engine:
         self.restart_akun = set()  # nama pending GANTI IP restart
         self.task_inflight = {}  # tid -> nama, anti rebutan antar akun
         self.penuh_cache = {}    # nama -> {tid: expiry} SLOTS_TAKEN
+        self.submit_last = {}    # nama -> monotonic last submit slot
+        self.submit_global = 0.0  # monotonic last submit, all akun
         self.generation = 0      # bumped on global stop / fresh start
         self.lock = threading.RLock()
         self.sem = threading.Semaphore(store.settings["paralel"])
@@ -1197,6 +1217,26 @@ class Engine:
             if a is not None:
                 time.sleep(min(0.5, sisa))
 
+    def _pace_submit(self, a, gen=None):
+        """Reserve a submit slot >=5s after this account's last
+        submit (and >=1s after any account's), then wait for it
+        interruptibly. Reservation under lock first, so parallel
+        workers queue on distinct slots instead of bursting.
+        False = stop requested while waiting."""
+        with self.lock:
+            slot = next_submit_slot(
+                self.submit_last.get(a["nama"]),
+                self.submit_global, time.monotonic())
+            self.submit_last[a["nama"]] = slot
+            self.submit_global = slot
+        tunggu = slot - time.monotonic()
+        if tunggu <= 0:
+            return True
+        if gen is None:      # CEK manual: no worker generation
+            time.sleep(tunggu)
+            return True
+        return self._sleep(tunggu, a, gen)
+
     def _ambil_rows(self, a, action, page=1):
         r = self._get(a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
                          f"&net=instagram&action={action}")
@@ -1269,6 +1309,9 @@ class Engine:
                 self.fetch_profile(a)
                 soc_id = int(a.get("account_id") or 0)
                 self.store.save()
+            if not self._pace_submit(a, gen):
+                a["_rt"]["info"] = "berhenti saat jeda submit 5s"
+                return "macet", False
             r = self._post(a, f"/api/tasks/{tid}/start",
                            {"social_account_id": soc_id})
             self.notify(f"[{a['nama']}] start tugas {tid} "
@@ -1335,6 +1378,8 @@ class Engine:
             if not self._sleep((r.get("submit_after_sec") or 5) + 2, a, gen):
                 return "queued", True
             for _ in range(r.get("attempts_max") or 5):
+                if not self._pace_submit(a, gen):
+                    return "queued", True
                 c = self._post(a, f"/api/tasks/{tid}/api-check")
                 self.notify(
                     f"[{a['nama']}] api-check {tid}: "
@@ -1535,7 +1580,7 @@ class Engine:
                             progres = True
                             self._sleep(60, a, gen)
                             break
-                        if not self._sleep(4, a, gen):
+                        if not self._sleep(SUBMIT_GAP, a, gen):
                             break
                         continue
                     if hasil == "cooldown":
@@ -1830,6 +1875,7 @@ class Engine:
                 try:
                     sisa = []
                     for tid in list(a["queue"]):
+                        self._pace_submit(a)
                         c = self._post(a, f"/api/tasks/{tid}/api-check")
                         if c.get("code") == "queued" and not c.get("found"):
                             sisa.append(tid)
