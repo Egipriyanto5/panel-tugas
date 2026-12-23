@@ -79,6 +79,7 @@ def status_dict(engine):
         "telegram_on": TELEGRAM_ON,
         "events": [{"time": int(t), "text": x}
                    for t, x in reversed(list(EVENTS))],
+        "wd_log": store.wd_log_public(50),
         "server_time": int(now),
     }
 
@@ -239,6 +240,29 @@ padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.06);word-break:break-w
 .ev .dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;margin-top:5px;
 background:#2EE6A8;box-shadow:0 0 10px rgba(46,230,168,.7)}
 .ev b{color:#5EB1F2;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
+.wdtot{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 12px}
+.wdtot div{flex:1;min-width:130px;background:rgba(255,209,102,.07);
+border:1px solid rgba(255,209,102,.25);border-radius:14px;padding:11px 13px}
+.wdtot b{display:block;font-size:20px;color:#FFD166}
+.wdtot span{color:#93A4B8;font-size:12px;font-weight:700}
+.wdfilter{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.wdfilter button{padding:8px 13px;border-radius:999px;cursor:pointer;
+border:1px solid rgba(255,255,255,.12);background:rgba(38,50,66,.8);
+color:#A9BACD;font-size:13px;font-weight:700}
+.wdfilter button.on{background:linear-gradient(135deg,#FFD166,#FFB84D);
+color:#2A1D00;border:0}
+.wdrow{display:flex;gap:10px;align-items:flex-start;color:#A9BACD;
+font-size:13px;padding:9px 2px;border-bottom:1px solid rgba(255,255,255,.06);
+word-break:break-word}
+.wdrow:last-child{border-bottom:0}
+.wdrow b{color:#5EB1F2;white-space:nowrap;font-variant-numeric:tabular-nums}
+.wdst{flex:0 0 auto;padding:3px 10px;border-radius:999px;font-size:11px;
+font-weight:900;letter-spacing:.4px}
+.wdst.submitted{color:#05231A;background:#2EE6A8}
+.wdst.repeated{color:#2A1D00;background:#FFD166}
+.wdst.error{color:#FF7A7A;background:rgba(255,90,90,.16)}
+.wdst.skipped{color:#93A4B8;background:rgba(255,255,255,.08)}
+.wdamt{color:#FFD166;font-weight:800;white-space:nowrap}
 #cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
 grid-auto-rows:1fr;align-items:stretch}
 #cards .card{margin:0;padding:13px;border-radius:18px;min-width:0;
@@ -338,6 +362,21 @@ Panel Tugas / VPS lain)<input id="imp_file" type="file"
 accept=".json,application/json"></label>
 <button class="save" onclick="importAkun()">IMPORT FILE ITU</button>
 </div>
+<div class="settings"><h2>💸 Log Withdraw</h2>
+<div class="wdtot">
+<div><b id="wd_today">$0.00</b><span>TERKIRIM HARI INI</span></div>
+<div><b id="wd_all">$0.00</b><span>TOTAL TERKIRIM</span></div>
+</div>
+<div class="wdfilter" id="wd_filter">
+<button class="on" onclick="wdFilter('semua',this)">Semua</button>
+<button onclick="wdFilter('submitted',this)">Terkirim</button>
+<button onclick="wdFilter('repeated',this)">Sudah diajukan</button>
+<button onclick="wdFilter('error',this)">Error</button>
+<button onclick="wdFilter('skipped',this)">Dilewati</button>
+</div>
+<div id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
+<button class="save" onclick="exportWdLog()">EXPORT LOG WD
+(download JSON, wallet tersamar)</button></div>
 <div class="settings"><h2>Kejadian terakhir</h2>
 <div id="events"><div class="ev">Belum ada kejadian.</div></div></div>
 <div class="settings"><h2>Setting</h2><div class="grid">
@@ -478,12 +517,59 @@ async function refresh(){
       Hapus Akun</button>
     </div>
    </div>`}).join("");
+  renderWdLog(d.wd_log);
   const ev=document.getElementById("events");
   ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{
    const t=new Date(e.time*1000).toLocaleTimeString("id-ID");
    return `<div class="ev"><span class="dot"></span><b>${t}</b><span>${esc(e.text)}</span></div>`}).join("")
    :'<div class="ev">Belum ada kejadian.</div>';
  }catch(e){}
+}
+let wdLogData=null,wdFilterStatus="semua";
+const WD_LABEL={submitted:"TERKIRIM",repeated:"SUDAH DIAJUKAN",
+error:"ERROR",skipped:"DILEWATI"};
+function wdFilter(st,btn){wdFilterStatus=st;
+ document.querySelectorAll("#wd_filter button").forEach(b=>
+  b.classList.toggle("on",b===btn));
+ renderWdLog(wdLogData);}
+function renderWdLog(wl){
+ if(wl)wdLogData=wl;
+ const box=document.getElementById("wdlog");
+ if(!wdLogData){return}
+ const t=wdLogData.totals||{};
+ document.getElementById("wd_today").textContent=
+  "$"+(t.today||0).toFixed(2)+" ("+(t.today_count||0)+"x)";
+ document.getElementById("wd_all").textContent=
+  "$"+(t.all||0).toFixed(2)+" ("+(t.all_count||0)+"x)";
+ const rows=(wdLogData.records||[]).filter(r=>
+  wdFilterStatus==="semua"||r.status===wdFilterStatus);
+ box.innerHTML=rows.length?rows.map(r=>{
+  const w=new Date(r.time*1000);
+  const jam=w.toLocaleDateString("id-ID",{day:"numeric",month:"short"})
+   +" "+w.toLocaleTimeString("id-ID",{hour:"2-digit",minute:"2-digit"});
+  const amt=r.amount>0?'<span class="wdamt">$'+r.amount.toFixed(2)
+   +"</span> ":"";
+  const id=r.withdrawal_id?" • ID "+esc(r.withdrawal_id):"";
+  const wal=r.wallet_masked?" • "+esc(r.wallet_masked):"";
+  const code=r.code&&r.status==="error"?" • "+esc(r.code):"";
+  return `<div class="wdrow"><b>${jam}</b>
+   <span class="wdst ${esc(r.status)}">${WD_LABEL[r.status]||esc(r.status)}</span>
+   <span>${amt}<b style="color:#F2F6FA">${esc(r.account)}</b>${id}${wal}${code}
+   <br>${esc(r.message)}</span></div>`}).join("")
+  :'<div class="ev">Tidak ada catatan dengan filter ini.</div>';
+}
+async function exportWdLog(){
+ const r=await fetch("/api/wd-log/export",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({csrf:CSRF})});
+ if(!r.ok){document.getElementById("msg").textContent=
+  "Export log WD gagal ("+r.status+")";return}
+ const blob=await r.blob();
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(blob);a.download="panel-tugas-wd-log.json";
+ a.click();URL.revokeObjectURL(a.href);
+ document.getElementById("msg").textContent=
+  "Log WD terdownload (wallet cuma ujung tersamar).";
 }
 async function post(path,body){
  const r=await fetch(path,{method:"POST",
@@ -828,6 +914,12 @@ def make_handler(engine, password):
                 self._send(200, data, "application/json", {
                     "Content-Disposition":
                         'attachment; filename="panel-tugas-backup.json"'})
+            elif path == "/api/wd-log/export":
+                data = engine.store.wd_log_export_json().encode()
+                record_event("Export log withdraw dari dashboard.")
+                self._send(200, data, "application/json", {
+                    "Content-Disposition":
+                        'attachment; filename="panel-tugas-wd-log.json"'})
             elif path == "/api/import":
                 try:
                     baru, ganti = engine.store.import_json(

@@ -12,6 +12,8 @@ Mirrors the Android app Engine.java:
 - auto-WD pr.social: balance > $0.10 -> withdraw USDT BEP20 to the
   wallet registered on that pr.social account (GET cabinet/wallet;
   toggle default ON; optional override wallet never exported/logged)
+- withdraw log terpisah: data/wd-log.json (maks 500 catatan,
+  wallet cuma ujung tersamar)
 """
 import datetime
 import hashlib
@@ -197,6 +199,54 @@ def wd_public(settings):
         "wd_wallet_set": bool(clean_wallet(settings.get("wd_wallet"))),
         "wd_wallet_masked": mask_wallet(settings.get("wd_wallet")),
     }
+
+
+WD_LOG_MAX = 500          # catatan withdraw log yang disimpan
+WD_LOG_DEDUPE = 3600      # skip sama per akun tidak dicatat ulang <1 jam
+WD_LOG_STATUS = ("submitted", "repeated", "error", "skipped")
+
+
+def wd_log_record(account, status, amount=0, withdrawal_id="",
+                  wallet="", message="", code="", now=None):
+    """One withdraw-log record. Wallet masked ending only, ever."""
+    try:
+        amount = round(float(amount or 0), 2)
+    except (TypeError, ValueError):
+        amount = 0
+    return {
+        "time": int(time.time() if now is None else now),
+        "account": str(account or ""),
+        "amount": amount,
+        "status": status if status in WD_LOG_STATUS else "error",
+        "withdrawal_id": withdrawal_id if withdrawal_id is not None else "",
+        "wallet_masked": wallet if str(wallet).startswith("...")
+        else mask_wallet(wallet),
+        "message": str(message or "")[:300],
+        "code": str(code or "")[:80],
+    }
+
+
+def wd_log_totals(records, now=None):
+    """Submitted totals (repeated excluded: same money, no double
+    count). "Today" = server local date."""
+    now = time.time() if now is None else now
+    hari_ini = datetime.date.fromtimestamp(now)
+    total = hari = 0.0
+    n = n_hari = 0
+    for r in records or []:
+        if r.get("status") != "submitted":
+            continue
+        try:
+            amount = float(r.get("amount") or 0)
+        except (TypeError, ValueError):
+            continue
+        total += amount
+        n += 1
+        if datetime.date.fromtimestamp(r.get("time") or 0) == hari_ini:
+            hari += amount
+            n_hari += 1
+    return {"today": round(hari, 2), "today_count": n_hari,
+            "all": round(total, 2), "all_count": n}
 
 
 def _parse_waktu(v):
@@ -474,6 +524,20 @@ class Store:
             # so Auto WD defaults ON even on existing installs.
             self.data["settings"]["wd_auto"] = True
             self.data["settings"]["wd_auto_v2"] = True
+        # Withdraw log terpisah di samping accounts.json:
+        # data/wd-log.json, append + cap, wallet tersamar saja.
+        self.wd_log_path = os.path.join(
+            os.path.dirname(os.path.abspath(path)), "wd-log.json")
+        self.wd_log = []
+        if os.path.exists(self.wd_log_path):
+            try:
+                with open(self.wd_log_path) as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    self.wd_log = [r for r in loaded
+                                   if isinstance(r, dict)][-WD_LOG_MAX:]
+            except Exception:
+                pass
         for a in self.data["accounts"]:
             a.setdefault("enabled", True)
             a["proxy_salt"] = _salt(a.get("proxy_salt"))
@@ -506,6 +570,54 @@ class Store:
             with open(tmp, "w") as f:
                 json.dump(clean, f)
             os.replace(tmp, self.path)
+
+    def record_wd(self, account, status, amount=0, withdrawal_id="",
+                  wallet="", message="", code="", now=None):
+        """Append one WD record to data/wd-log.json (cap 500).
+        Identical skipped reason per account within an hour is
+        not re-logged, so the 5-minute sweep cannot flood it.
+        Returns the record, or None when deduped."""
+        rec = wd_log_record(account, status, amount, withdrawal_id,
+                            wallet, message, code, now)
+        with self.lock:
+            if rec["status"] == "skipped":
+                for lama in reversed(self.wd_log):
+                    if lama.get("account") == rec["account"] \
+                            and lama.get("status") == "skipped" \
+                            and lama.get("message") == rec["message"] \
+                            and rec["time"] - (lama.get("time") or 0) \
+                            < WD_LOG_DEDUPE:
+                        return None
+            self.wd_log.append(rec)
+            del self.wd_log[:-WD_LOG_MAX]
+            try:
+                os.makedirs(os.path.dirname(self.wd_log_path),
+                            exist_ok=True)
+                tmp = self.wd_log_path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(self.wd_log, f)
+                os.replace(tmp, self.wd_log_path)
+            except Exception:
+                pass    # log gagal tulis tidak boleh ganggu WD
+        return rec
+
+    def wd_log_public(self, limit=50):
+        """Latest-first records + totals, safe for dashboard."""
+        with self.lock:
+            records = list(self.wd_log)
+        return {"records": list(reversed(records[-limit:])),
+                "totals": wd_log_totals(records),
+                "total_records": len(records)}
+
+    def wd_log_export_json(self):
+        """Full log download (masked wallets only)."""
+        with self.lock:
+            records = list(self.wd_log)
+        return json.dumps({
+            "app": "Panel Tugas", "kind": "wd-log",
+            "exportedAt": int(time.time() * 1000),
+            "totals": wd_log_totals(records),
+            "records": records}, indent=2)
 
     def export_json(self):
         with self.lock:
@@ -826,8 +938,22 @@ class Engine:
         return "Auto WD dicek buat semua akun."
 
     def _withdraw(self, a):
-        """One auto-WD attempt. Returns {status, message, amount}.
+        """One auto-WD attempt + catat ke log withdraw terpisah
+        (data/wd-log.json). Returns {status, message, amount}.
         status: ok | skip | error. Never logs the full wallet."""
+        hasil = self._withdraw_coba(a)
+        status = {"ok": "repeated" if hasil.get("repeated")
+                  else "submitted",
+                  "skip": "skipped"}.get(hasil.get("status"),
+                                         "error")
+        self.store.record_wd(
+            a["nama"], status, hasil.get("amount") or 0,
+            hasil.get("withdrawal_id") or "",
+            hasil.get("wallet_masked") or "",
+            hasil.get("message") or "", hasil.get("code") or "")
+        return hasil
+
+    def _withdraw_coba(self, a):
         s = self.store.settings
         override = clean_wallet(s.get("wd_wallet"))
         nama = a["nama"]
@@ -861,7 +987,8 @@ class Engine:
                 self.store.save()
                 self.notify(msg)
                 return {"status": "error", "amount": 0,
-                        "message": msg}
+                        "message": msg,
+                        "code": type(e).__name__}
             bal = info["balance"]
             if bal is None:
                 bal = a.get("balance") or 0
@@ -870,7 +997,9 @@ class Engine:
                 msg = f"[{nama}] WD ditunda: {info['blocked']}."
                 self.notify(msg)
                 return {"status": "skip", "amount": 0,
-                        "message": msg}
+                        "message": msg, "code": info["blocked"],
+                        "wallet_masked": mask_wallet(
+                            override or info["wallet"])}
             wallet = override or info["wallet"]
             if not wallet:
                 self.store.save()
@@ -911,8 +1040,10 @@ class Engine:
                 a["wd_error_time"] = time.time()
                 self.store.save()
                 self.notify(msg)
-                return {"status": "error", "amount": 0,
-                        "message": msg}
+                return {"status": "error", "amount": amount,
+                        "message": msg,
+                        "code": type(e).__name__,
+                        "wallet_masked": mask_wallet(wallet)}
             if r.get("ok"):
                 a["wd_last_time"] = time.time()
                 a["wd_last_id"] = r.get("withdrawalId") or ""
@@ -940,7 +1071,9 @@ class Engine:
                           if r.get("holdUntil") else ""))
                 self.notify(msg)
                 return {"status": "ok", "amount": amount,
-                        "message": msg}
+                        "message": msg, "repeated": sudah,
+                        "withdrawal_id": a["wd_last_id"],
+                        "wallet_masked": mask_wallet(wallet)}
             code = r.get("code") or r.get("error") or "ditolak"
             if r.get("balance") is not None:
                 try:
@@ -954,7 +1087,9 @@ class Engine:
             if r.get("balance") is not None:
                 msg += f" (balance ${a['balance']:.4f})"
             self.notify(msg)
-            return {"status": "error", "amount": 0, "message": msg}
+            return {"status": "error", "amount": amount,
+                    "message": msg, "code": str(code),
+                    "wallet_masked": mask_wallet(wallet)}
         finally:
             lock.release()
 

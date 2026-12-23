@@ -710,6 +710,51 @@ with tempfile.TemporaryDirectory() as td:
         hasil["status"] == "error" and acc["balance"] == 0.0037
         and any("INSUFFICIENT_BALANCE" in k for k in kejadian)
         and e._withdraw(acc)["status"] == "skip")
+    # log withdraw terpisah: file data/wd-log.json, semua status
+    log_path = os.path.join(td, "wd-log.json")
+    with open(log_path) as f:
+        log_file = json.load(f)
+    status_log = [r["status"] for r in log_file]
+    cek("log WD tertulis: submitted/repeated/error/skipped",
+        status_log.count("submitted") == 2
+        and status_log.count("repeated") == 1
+        and status_log.count("error") == 1
+        and status_log.count("skipped") >= 4
+        and all(r["account"] == "wd1" and r["time"] > 0
+                for r in log_file))
+    sub = [r for r in log_file if r["status"] == "submitted"][0]
+    cek("log WD submitted: amount/ID/wallet tersamar, tanpa wallet utuh",
+        sub["amount"] == 0.14 and sub["withdrawal_id"] == 4242
+        and sub["wallet_masked"] == "...cdcdcd"
+        and WALLET_API not in json.dumps(log_file)
+        and WALLET_DUMMY not in json.dumps(log_file))
+    err = [r for r in log_file if r["status"] == "error"][0]
+    cek("log WD error: code + amount percobaan tercatat",
+        err["code"] == "INSUFFICIENT_BALANCE"
+        and err["amount"] == 0.20)
+    pub = st.wd_log_public(50)
+    cek("log WD totals: hari ini = total, repeated tidak dobel",
+        pub["totals"]["today"] == pub["totals"]["all"] == 0.39
+        and pub["totals"]["all_count"] == 2
+        and pub["records"][0]["status"] == "skipped"
+        and pub["total_records"] == len(log_file))
+    cek("export log WD JSON masked saja",
+        WALLET_API not in st.wd_log_export_json()
+        and json.loads(st.wd_log_export_json())["kind"] == "wd-log")
+    # dedupe skip sama <1 jam + cap 500 + reload dari file
+    n0 = len(st.wd_log)
+    st.record_wd("wd1", "skipped", message="alasan sama")
+    st.record_wd("wd1", "skipped", message="alasan sama")
+    cek("log WD skip sama didedupe",
+        len(st.wd_log) == n0 + 1)
+    for i in range(600):
+        st.record_wd("cap", "error", message=f"e{i}", code="X")
+    cek("log WD cap 500",
+        len(st.wd_log) == 500
+        and st.wd_log[-1]["message"] == "e599")
+    st3 = eng.Store(os.path.join(td, "accounts.json"))
+    cek("log WD reload dari file sesudah restart",
+        len(st3.wd_log) == 500)
     # export tidak bawa override, import mempertahankan lokal
     cek("export tidak bawa wallet override",
         WALLET_DUMMY not in st.export_json())

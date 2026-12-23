@@ -203,7 +203,12 @@ Telegram diisi).
    (jumlah dibulatkan ke bawah ke sen), tanpa tombol manual.
    Dicek tiap balance diperbarui, sesudah tugas, tiap **CEK**,
    dan berkala tiap 5 menit; hasilnya (jumlah + ID withdrawal,
-   wallet tersamar) muncul di Kejadian terakhir. Akun yang
+   wallet tersamar) muncul di Kejadian terakhir dan tercatat
+   permanen di bagian **Log Withdraw** terpisah (file
+   `data/wd-log.json`, maks 500 catatan): ada total terkirim
+   hari ini + total semua, filter Terkirim/Sudah diajukan/
+   Error/Dilewati, dan tombol **EXPORT LOG WD** (JSON, wallet
+   cuma ujung tersamar). Akun yang
    withdraw-nya di-pause/cooldown/dibatasi otomatis ditunda.
    Di Setting ada kolom **Wallet override** opsional kalau mau
    semua akun WD ke satu wallet lain (isi `HAPUS` buat
