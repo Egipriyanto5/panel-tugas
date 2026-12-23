@@ -86,21 +86,31 @@ def status_dict(engine):
 LOGIN_HTML = """<!doctype html><html lang="id"><head>
 <meta charset="utf-8"><meta name="viewport"
 content="width=device-width,initial-scale=1">
-<title>Panel Tugas - Login</title><style>
-*{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
-font-family:system-ui,sans-serif;display:flex;align-items:center;
-justify-content:center;min-height:100vh}
-.card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
-padding:28px;width:min(92vw,360px)}
-h1{margin:0 0 4px;font-size:26px}.sub{color:#8B98A9;margin:0 0 20px;
+<title>Panel Tugas - Login</title><style>*{box-sizing:border-box}body{margin:0;color:#F2F6FA;
+font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;
+justify-content:center;min-height:100vh;padding:16px;
+background:radial-gradient(900px 500px at 15% -10%,rgba(46,230,168,.22),transparent 60%),
+radial-gradient(800px 500px at 110% 110%,rgba(63,120,255,.25),transparent 60%),
+linear-gradient(160deg,#0A1120,#070B12 55%,#0B1524)}
+.card{background:rgba(18,26,38,.72);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.09);border-radius:24px;
+padding:32px 28px;width:min(92vw,380px);
+box-shadow:0 24px 60px rgba(0,0,0,.5)}
+.logo{width:54px;height:54px;border-radius:16px;display:flex;
+align-items:center;justify-content:center;font-size:26px;font-weight:900;
+color:#05231A;background:linear-gradient(135deg,#2EE6A8,#37C8E6);
+box-shadow:0 10px 26px rgba(46,230,168,.35);margin-bottom:16px}
+h1{margin:0 0 4px;font-size:28px;letter-spacing:-.5px}.sub{color:#93A4B8;margin:0 0 20px;
 font-size:14px}
-input{width:100%;padding:13px;border-radius:12px;border:1px solid
-#1E2A3A;background:#0D1420;color:#F2F6FA;font-size:16px}
-button{width:100%;margin-top:14px;padding:13px;border:0;
-border-radius:12px;background:#2EE6A8;color:#05231A;font-size:16px;
-font-weight:700}
-.err{color:#FF5A5A;font-size:14px;margin:12px 0 0}
-</style></head><body><form class="card" method="post" action="/login">
+input{width:100%;padding:14px;border-radius:14px;border:1px solid
+rgba(255,255,255,.1);background:rgba(10,17,28,.8);color:#F2F6FA;font-size:16px;outline:none}
+input:focus{border-color:#2EE6A8;box-shadow:0 0 0 3px rgba(46,230,168,.18)}
+button{width:100%;margin-top:14px;padding:14px;border:0;cursor:pointer;
+border-radius:14px;background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;font-size:16px;
+font-weight:800;box-shadow:0 10px 24px rgba(46,230,168,.28)}
+button:active{transform:scale(.98)}
+.err{color:#FF7A7A;font-size:14px;margin:12px 0 0}</style></head><body><form class="card" method="post" action="/login">
+<div class="logo">P</div>
 <h1>Panel Tugas</h1><p class="sub">Masukkan password dashboard</p>
 <input type="password" name="password" autofocus
 autocomplete="current-password" placeholder="Password">
@@ -111,94 +121,164 @@ __ERR__
 DASH_HTML = """<!doctype html><html lang="id"><head>
 <meta charset="utf-8"><meta name="viewport"
 content="width=device-width,initial-scale=1">
-<title>Panel Tugas</title><style>
-*{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
-font-family:system-ui,sans-serif;padding:18px 14px 90px}
+<title>Panel Tugas</title><style>*{box-sizing:border-box}
+body{margin:0;color:#F2F6FA;font-family:system-ui,-apple-system,sans-serif;
+padding:18px 14px 90px;min-height:100vh;
+background:radial-gradient(1000px 520px at 10% -8%,rgba(46,230,168,.18),transparent 60%),
+radial-gradient(900px 560px at 108% 12%,rgba(63,120,255,.20),transparent 60%),
+radial-gradient(700px 500px at 50% 115%,rgba(124,92,214,.14),transparent 60%),
+linear-gradient(165deg,#0A1120,#070B12 55%,#0B1524);background-attachment:fixed}
 .wrap{max-width:1100px;margin:0 auto}
-.head{display:flex;justify-content:space-between;align-items:center}
-h1{margin:0;font-size:30px}
-.pill{border:1px solid #2EE6A8;color:#2EE6A8;border-radius:999px;
-padding:6px 14px;font-size:13px;font-weight:700}
-.pill.off{border-color:#8B98A9;color:#8B98A9}
-.sub{color:#8B98A9;margin:6px 0 16px;font-size:14px}
-.controls{display:flex;gap:10px;margin:0 0 16px}
-.controls button{flex:1;padding:14px 0;border:0;border-radius:14px;
-font-size:15px;font-weight:800;cursor:pointer}
-.jalan{background:#2EE6A8;color:#05231A}
-.cek{background:#263242;color:#F2F6FA}
-.stop{background:#2A1218;color:#FF5A5A}
-.card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
-padding:16px;margin:0 0 12px}
-.card.active{border-color:#14532d;background:#0d1f18}
-.card.off{opacity:.55}
-.st.dimatikan{color:#8B98A9}
-.cardbtns .on{background:#2EE6A8;color:#05231A}
-.cardbtns .offbtn{background:#2A1218;color:#FF5A5A}
+.hero{background:rgba(18,26,38,.66);backdrop-filter:blur(16px);
+border:1px solid rgba(255,255,255,.09);border-radius:24px;
+padding:20px 22px;margin-bottom:14px;box-shadow:0 20px 50px rgba(0,0,0,.42)}
+.head{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.brand{display:flex;align-items:center;gap:13px;min-width:0}
+.logo{width:48px;height:48px;flex:0 0 48px;border-radius:15px;display:flex;
+align-items:center;justify-content:center;font-size:23px;font-weight:900;
+color:#05231A;background:linear-gradient(135deg,#2EE6A8,#37C8E6);
+box-shadow:0 10px 24px rgba(46,230,168,.32)}
+h1{margin:0;font-size:27px;letter-spacing:-.5px;line-height:1.1}
+.clock{color:#93A4B8;font-size:13px;margin-top:2px}
+.pill{border:1px solid rgba(46,230,168,.55);color:#2EE6A8;border-radius:999px;
+padding:7px 15px;font-size:13px;font-weight:800;white-space:nowrap;
+background:rgba(46,230,168,.1);box-shadow:0 0 18px rgba(46,230,168,.15)}
+.pill.off{border-color:rgba(255,255,255,.18);color:#93A4B8;background:rgba(255,255,255,.04);box-shadow:none}
+.totalrow{display:flex;align-items:flex-end;gap:14px;margin-top:16px;flex-wrap:wrap}
+.totalbal{font-size:40px;font-weight:900;letter-spacing:-1px;line-height:1;
+background:linear-gradient(92deg,#2EE6A8,#37C8E6);-webkit-background-clip:text;
+background-clip:text;color:transparent}
+.totallabel{color:#93A4B8;font-size:13px;padding-bottom:5px}
+.sub{color:#93A4B8;margin:6px 0 0;font-size:14px}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:0 0 14px}
+.stat{background:rgba(18,26,38,.66);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:13px 8px;
+text-align:center;box-shadow:0 12px 30px rgba(0,0,0,.32)}
+.stat b{display:block;font-size:23px;font-weight:900;line-height:1.1}
+.stat span{color:#93A4B8;font-size:11px;font-weight:700;letter-spacing:.4px}
+.stat.mint b{color:#2EE6A8}.stat.amber b{color:#FFC24B}
+.stat.red b{color:#FF7A7A}.stat.blue b{color:#5EB1F2}.stat.gold b{color:#FFD166}
+.controls{display:flex;gap:10px;margin:0 0 14px}
+.controls button{flex:1;padding:15px 0;border:0;border-radius:16px;
+font-size:15px;font-weight:800;cursor:pointer;transition:transform .08s,filter .15s}
+.controls button:hover{filter:brightness(1.08)}
+.controls button:active{transform:scale(.97)}
+.jalan{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;
+box-shadow:0 12px 28px rgba(46,230,168,.28)}
+.cek{background:rgba(38,50,66,.85);color:#F2F6FA;border:1px solid rgba(255,255,255,.09)!important}
+.stop{background:rgba(255,90,90,.13);color:#FF7A7A;border:1px solid rgba(255,90,90,.3)!important}
+.card{background:rgba(18,26,38,.68);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.08);border-radius:20px;
+padding:16px;margin:0 0 12px;box-shadow:0 14px 34px rgba(0,0,0,.34);
+transition:border-color .2s,transform .15s}
+.card:hover{transform:translateY(-2px)}
+.card.active{border-color:rgba(46,230,168,.45);
+box-shadow:0 14px 34px rgba(0,0,0,.34),0 0 0 1px rgba(46,230,168,.12),0 8px 26px rgba(46,230,168,.1)}
+.card.off{opacity:.52}
+.card.wdready{border-color:rgba(255,209,102,.5)}
 .row{display:flex;align-items:center;gap:12px}
-.avatar{width:52px;height:52px;border-radius:50%;flex:0 0 52px;
+.avatar{width:52px;height:52px;border-radius:16px;flex:0 0 52px;
 display:flex;align-items:center;justify-content:center;font-size:22px;
-font-weight:800;color:#fff}
+font-weight:800;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
 .name{font-weight:700;font-size:16px;word-break:break-all;flex:1}
-.st{border-radius:999px;padding:5px 12px;font-size:12px;
-font-weight:700;background:#263242;color:#8B98A9;white-space:nowrap}
-.st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B}.st.follow,.st.like,.st.kerja{color:#2EE6A8}
-.st.macet,.st.STOP,.st.ERROR{color:#FF5A5A}
-.bar{height:5px;background:#263242;border-radius:99px;margin:12px 0 4px;
-overflow:hidden}.bar i{display:block;height:100%;background:#2EE6A8}
-.prog{text-align:right;color:#8B98A9;font-size:13px}
-.meta{color:#8B98A9;font-size:14px;margin-top:6px}
-.target{color:#2EE6A8;font-size:14px;margin-top:4px;
-word-break:break-all}
-.info{color:#FF5A5A;font-size:14px;margin-top:4px;
-word-break:break-all}
-.settings{background:#121A26;border:1px solid #1E2A3A;
-border-radius:18px;padding:16px;margin-top:18px}
-.settings h2{margin:0 0 12px;font-size:17px}
+.st{border-radius:999px;padding:5px 12px;font-size:12px;font-weight:800;
+background:rgba(255,255,255,.07);color:#93A4B8;white-space:nowrap;
+border:1px solid rgba(255,255,255,.09)}
+.st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B;background:rgba(255,194,75,.12);border-color:rgba(255,194,75,.35)}
+.st.follow,.st.like,.st.kerja,.st.login{color:#2EE6A8;background:rgba(46,230,168,.12);border-color:rgba(46,230,168,.4)}
+.st.antri{color:#5EB1F2;background:rgba(94,177,242,.12);border-color:rgba(94,177,242,.35)}
+.st.macet,.st.STOP,.st.ERROR,.st.SESI{color:#FF7A7A;background:rgba(255,90,90,.13);border-color:rgba(255,90,90,.38)}
+.st.dimatikan{color:#93A4B8}
+.wdbadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;
+font-size:11px;font-weight:900;letter-spacing:.5px;color:#2A1D00;
+background:linear-gradient(135deg,#FFD166,#FFB84D);
+box-shadow:0 6px 16px rgba(255,209,102,.3)}
+.bar{height:7px;background:rgba(255,255,255,.08);border-radius:99px;margin:12px 0 4px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;
+background:linear-gradient(90deg,#2EE6A8,#37C8E6);transition:width .6s ease}
+.prog{text-align:right;color:#93A4B8;font-size:13px;font-weight:700}
+.meta{color:#A9BACD;font-size:14px;margin-top:6px}
+.meta .bal{color:#2EE6A8;font-weight:800}
+.target{color:#2EE6A8;font-size:14px;margin-top:4px;word-break:break-all}
+.info{color:#FF9A9A;font-size:14px;margin-top:6px;word-break:break-all;
+background:rgba(255,90,90,.08);border:1px solid rgba(255,90,90,.18);
+border-radius:11px;padding:7px 10px}
+.settings{background:rgba(18,26,38,.66);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.08);border-radius:20px;padding:18px;
+margin-top:16px;box-shadow:0 14px 34px rgba(0,0,0,.32)}
+.settings h2{margin:0 0 12px;font-size:17px;letter-spacing:-.2px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-label{color:#8B98A9;font-size:13px;display:block}
-input{width:100%;margin-top:5px;padding:11px;border-radius:11px;
-border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
-font-size:16px}
-.save{width:100%;margin-top:12px;padding:12px;border:0;
-border-radius:12px;background:#263242;color:#F2F6FA;font-weight:700}
-#msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:10px 0}
-.empty{color:#8B98A9;text-align:center;padding:30px 0;
-grid-column:1/-1}
-textarea{width:100%;margin-top:5px;padding:11px;border-radius:11px;
-border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
-font-size:14px;min-height:70px}
+label{color:#93A4B8;font-size:13px;display:block}
+input,textarea{width:100%;margin-top:5px;padding:11px;border-radius:12px;
+border:1px solid rgba(255,255,255,.1);background:rgba(10,17,28,.78);
+color:#F2F6FA;font-size:16px;outline:none}
+textarea{font-size:14px;min-height:70px}
+input:focus,textarea:focus{border-color:#2EE6A8;box-shadow:0 0 0 3px rgba(46,230,168,.16)}
+input[type=checkbox]{width:20px;height:20px;accent-color:#2EE6A8;margin:0}
+.save{width:100%;margin-top:12px;padding:13px;border:0;cursor:pointer;
+border-radius:13px;background:rgba(38,50,66,.9);color:#F2F6FA;font-weight:800;
+transition:filter .15s,transform .08s}
+.save:hover{filter:brightness(1.12)}.save:active{transform:scale(.98)}
+.save:disabled{opacity:.55}
+#msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:4px 0 10px;font-weight:600}
+.empty{color:#93A4B8;text-align:center;padding:34px 0;grid-column:1/-1;
+background:rgba(18,26,38,.6);border:1px dashed rgba(255,255,255,.14);border-radius:20px}
 .warn{color:#FFC24B;font-size:13px}
 .cardbtns{display:flex;gap:8px;margin-top:10px}
-.cardbtns button{flex:1;padding:9px 0;border:0;border-radius:10px;
-background:#263242;color:#F2F6FA;font-size:13px;font-weight:700}
-.cardbtns .del{background:#2A1218;color:#FF5A5A}
-.ev{color:#8B98A9;font-size:13px;padding:7px 0;
-border-bottom:1px solid #1E2A3A;word-break:break-word}
-.ev b{color:#F2F6FA;font-weight:600}
+.cardbtns button{flex:1;padding:9px 0;border:1px solid rgba(255,255,255,.08);
+border-radius:11px;background:rgba(38,50,66,.8);color:#F2F6FA;font-size:13px;
+font-weight:700;cursor:pointer;transition:filter .15s,transform .08s}
+.cardbtns button:hover{filter:brightness(1.15)}
+.cardbtns button:active{transform:scale(.96)}
+.cardbtns .on{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;border:0}
+.cardbtns .offbtn{background:rgba(255,90,90,.13);color:#FF7A7A;border-color:rgba(255,90,90,.3)}
+.cardbtns .del{background:transparent;color:#FF7A7A;border-color:rgba(255,90,90,.25)}
+.ev{display:flex;gap:10px;align-items:flex-start;color:#A9BACD;font-size:13px;
+padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.06);word-break:break-word}
+.ev:last-child{border-bottom:0}
+.ev .dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;margin-top:5px;
+background:#2EE6A8;box-shadow:0 0 10px rgba(46,230,168,.7)}
+.ev b{color:#5EB1F2;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
 #cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
 grid-auto-rows:1fr;align-items:stretch}
-#cards .card{margin:0;padding:12px;border-radius:14px;min-width:0;
+#cards .card{margin:0;padding:13px;border-radius:18px;min-width:0;
 height:100%;display:flex;flex-direction:column}
-#cards .avatar{width:36px;height:36px;flex:0 0 36px;font-size:16px}
+#cards .avatar{width:38px;height:38px;flex:0 0 38px;font-size:16px;border-radius:12px}
 #cards .row{gap:8px}
 #cards .name{font-size:13px}
-#cards .st{padding:3px 8px;font-size:11px}
+#cards .st{padding:3px 9px;font-size:11px}
 #cards .bar{margin:9px 0 3px}
 #cards .prog{font-size:12px}
 #cards .meta,#cards .target,#cards .info{font-size:12px}
 #cards .info{display:-webkit-box;-webkit-line-clamp:3;
 -webkit-box-orient:vertical;overflow:hidden;line-height:1.35}
-#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:auto;
-padding-top:10px}
+#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:auto;padding-top:10px}
 #cards .cardbtns button{flex:1 1 45%;padding:8px 4px;font-size:12px}
-@media(min-width:900px){
-#cards{grid-template-columns:repeat(3,1fr);gap:12px}
-#cards .cardbtns button{flex:1 1 22%}
+@media(max-width:560px){
+ .stats{grid-template-columns:repeat(5,1fr);gap:6px}
+ .stat{padding:10px 2px;border-radius:14px}.stat b{font-size:18px}
+ .stat span{font-size:9px}
+ .totalbal{font-size:33px}h1{font-size:23px}
+ .controls button{font-size:13px;padding:13px 0}
 }
-</style></head><body><div class="wrap">
-<div class="head"><h1>Panel Tugas</h1><span class="pill" id="aktif">…</span>
+@media(min-width:900px){
+#cards{grid-template-columns:repeat(3,1fr);gap:13px}
+#cards .cardbtns button{flex:1 1 22%}
+}</style></head><body><div class="wrap">
+<div class="hero">
+<div class="head"><div class="brand"><div class="logo">P</div>
+<div><h1>Panel Tugas</h1><div class="clock" id="clock">…</div></div></div>
+<span class="pill" id="aktif">…</span></div>
+<div class="totalrow"><div class="totalbal" id="totalbal">$0.0000</div>
+<div class="totallabel">total balance<br>semua akun</div></div>
+<p class="sub" id="sub">memuat…</p></div>
+<div class="stats">
+<div class="stat mint"><b id="st_aktif">0</b><span>AKUN AKTIF</span></div>
+<div class="stat amber"><b id="st_jeda">0</b><span>JEDA</span></div>
+<div class="stat red"><b id="st_stop">0</b><span>STOP</span></div>
+<div class="stat blue"><b id="st_macet">0</b><span>MACET</span></div>
+<div class="stat gold"><b id="st_wd">0</b><span>SIAP WD</span></div>
 </div>
-<p class="sub" id="sub">memuat…</p>
 <div class="controls">
 <button class="jalan" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
 <button class="cek" onclick="control('cek')">CEK</button>
@@ -332,8 +412,21 @@ async function refresh(){
   const aktif=document.getElementById("aktif");
   aktif.textContent=d.running?"● AKTIF":"BERHENTI";
   aktif.className="pill"+(d.running?"":" off");
+  document.getElementById("totalbal").textContent=
+   "$"+d.total_balance.toFixed(4);
   document.getElementById("sub").textContent=
-   "Total balance $"+d.total_balance.toFixed(4)+" • follow + like";
+   d.accounts.length+" akun • follow + like • auto WD > $0.10";
+  const cnt=f=>d.accounts.filter(f).length;
+  document.getElementById("st_aktif").textContent=
+   cnt(a=>a.enabled&&!["STOP","ERROR","SESI MATI"].includes(a.status));
+  document.getElementById("st_jeda").textContent=
+   cnt(a=>["jeda","cooldown","nunggu","penuh"].includes(a.status));
+  document.getElementById("st_stop").textContent=
+   cnt(a=>["STOP","ERROR","SESI MATI"].includes(a.status)||!a.enabled);
+  document.getElementById("st_macet").textContent=
+   cnt(a=>a.status==="macet");
+  document.getElementById("st_wd").textContent=
+   cnt(a=>a.balance!=null&&a.balance>0.10);
   if(!settingsLoaded){settingsLoaded=true;
    for(const k of["paralel","max_jam","max_hari","jeda_menit",
     "proxy_host","proxy_port","proxy_user"])
@@ -358,7 +451,8 @@ async function refresh(){
    const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
    const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
    const active=["follow","like","kerja","login"].includes(a.status);
-   return `<div class="card${active?" active":""}${a.enabled?"":" off"}">
+   const wd=a.balance!=null&&a.balance>0.10;
+   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}">
     <div class="row"><div class="avatar"
      style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
      </div><div class="name">${esc(a.nama)}</div>
@@ -366,7 +460,8 @@ async function refresh(){
     <div class="bar"><i style="width:${pct}%"></i></div>
     <div class="prog">${a.tugas}/${a.max_hari}</div>
     <div class="meta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"}
-     ${jeda} • ${bal}</div>
+     ${jeda} • <span class="bal">${bal}</span></div>
+    ${wd?'<span class="wdbadge">SIAP WD</span>':""}
     <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
     ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
     <div class="cardbtns">
@@ -386,7 +481,7 @@ async function refresh(){
   const ev=document.getElementById("events");
   ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{
    const t=new Date(e.time*1000).toLocaleTimeString("id-ID");
-   return `<div class="ev"><b>${t}</b> ${esc(e.text)}</div>`}).join("")
+   return `<div class="ev"><span class="dot"></span><b>${t}</b><span>${esc(e.text)}</span></div>`}).join("")
    :'<div class="ev">Belum ada kejadian.</div>';
  }catch(e){}
 }
@@ -486,6 +581,12 @@ async function importAkun(){
   "Pilih file backup dulu.";return}
  post("/api/import",{text:await f.text()});
 }
+function tickClock(){const n=new Date();
+ document.getElementById("clock").textContent=
+  n.toLocaleDateString("id-ID",{weekday:"long",day:"numeric",
+   month:"long",year:"numeric"})+" • "+
+  n.toLocaleTimeString("id-ID");}
+tickClock();setInterval(tickClock,1000);
 refresh();setInterval(refresh,1000);
 </script></body></html>"""
 
