@@ -55,6 +55,29 @@ cek("like kosong", eng.parse_like_target({"target": ""}) is None)
 cek("like numeric", eng.parse_like_target(
     {"target": "1234567890123"}) == "1234567890123")
 
+# import sesi instagrapi JSON (format Android/Termux)
+sesi = eng.parse_session_json(json.dumps({
+    "uuids": {"uuid": "u-1", "phone_id": "p-1"},
+    "device_settings": {"model": "Pixel"},
+    "authorization_data": {"sessionid": "dummy-session",
+                           "ds_user_id": 12345},
+    "cookies": {"csrftoken": "csrf-dummy", "mid": "mid-dummy"}}))
+cek("sesi authorization_data", sesi["sessionid"] == "dummy-session"
+    and sesi["ds_user_id"] == "12345"
+    and sesi["csrftoken"] == "csrf-dummy"
+    and sesi["device"]["uuids"]["uuid"] == "u-1"
+    and sesi["settings"]["device_settings"]["model"] == "Pixel")
+sesi2 = eng.parse_session_json(json.dumps(
+    {"cookies": {"sessionid": "dari-cookies", "ds_user_id": "9"}}))
+cek("sesi dari cookies", sesi2["sessionid"] == "dari-cookies"
+    and sesi2["device"] == {})
+for buruk in ("bukan json", "[]", "{}", '{"uuids": {}}'):
+    try:
+        eng.parse_session_json(buruk)
+        cek(f"sesi buruk ditolak {buruk[:12]}", False)
+    except ValueError:
+        cek(f"sesi buruk ditolak {buruk[:12]}", True)
+
 # rolling cap
 now = time.time()
 hist = [now - 60 * i for i in range(10)]          # 10 dalam 1 jam

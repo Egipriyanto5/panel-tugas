@@ -124,14 +124,20 @@ Telegram diisi).
    (kosongkan kalau tanpa 2FA), cookie layanan. Tekan
    **LOGIN + TAMBAH AKUN**, tunggu sampai ada tulisan hasilnya
    (login bisa 1 menit). Password & kunci TOTP tidak disimpan.
-3. Tekan **JALANKAN**. Kartu akun bergerak real-time: status, jeda
+3. Akun yang sesinya sudah ada di Termux/HP bisa lewat form
+   **Import Sesi (instagrapi JSON)**: isi username, tempel isi file
+   session JSON atau pilih file `.json`-nya, cookie layanan boleh
+   sekalian. Tanpa login password. File session itu akses login,
+   jangan dikirim ke siapa pun. Akun yang sama jangan dijalankan
+   di HP dan VPS bersamaan.
+4. Tekan **JALANKAN**. Kartu akun bergerak real-time: status, jeda
    hitung mundur, Q/A/R, balance.
-4. Tombol di tiap kartu: **Pasang/Ganti Cookie**, **Hapus Akun**.
-5. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
+5. Tombol di tiap kartu: **Pasang/Ganti Cookie**, **Hapus Akun**.
+6. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
    memasukkan file backup dari aplikasi HP / VPS lain.
-6. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,
+7. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,
    macet, laporan tiap jam.
-7. Kalau halaman tidak kebuka padahal log bilang jalan: buka port
+8. Kalau halaman tidak kebuka padahal log bilang jalan: buka port
    TCP `18081` di firewall Tencent Cloud (inbound dari `0.0.0.0/0`).
 
 Muse bisa bantu memantau dashboard ini: kasih tahu Muse alamatnya

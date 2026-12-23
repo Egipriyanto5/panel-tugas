@@ -60,6 +60,47 @@ def parse_cookie(teks):
     return cookies
 
 
+def parse_session_json(teks):
+    """Validate an instagrapi session JSON (Termux/Android import).
+
+    Same acceptance as Android IgPy.importSesi: root object with
+    sessionid in authorization_data or cookies. Returns extracted
+    fields + the FULL settings dict, so the exact device/session it
+    came from is reused. Raises ValueError with a clear message;
+    never echoes session content.
+    """
+    try:
+        root = json.loads((teks or "").strip())
+    except Exception:
+        raise ValueError("JSON tidak bisa dibaca, cek lagi isinya")
+    if not isinstance(root, dict):
+        raise ValueError("format session JSON tidak dikenal")
+    auth = root.get("authorization_data")
+    auth = auth if isinstance(auth, dict) else {}
+    cookies = root.get("cookies")
+    cookies = cookies if isinstance(cookies, dict) else {}
+    sessionid = (auth.get("sessionid") or cookies.get("sessionid")
+                 or root.get("sessionid") or "")
+    if not sessionid:
+        raise ValueError("sessionid tidak ketemu di JSON")
+    ds = auth.get("ds_user_id") or cookies.get("ds_user_id") or ""
+    device = {}
+    if isinstance(root.get("uuids"), dict) and root["uuids"]:
+        device["uuids"] = root["uuids"]
+    if isinstance(root.get("device_settings"), dict) \
+            and root["device_settings"]:
+        device["device_settings"] = root["device_settings"]
+    return {
+        "sessionid": str(sessionid),
+        "ds_user_id": str(ds),
+        "csrftoken": str(cookies.get("csrftoken") or ""),
+        "auth_token": str(auth.get("auth_token") or ""),
+        "mid": str(cookies.get("mid") or root.get("mid") or ""),
+        "settings": root,
+        "device": device,
+    }
+
+
 def merge_tasks(follow_rows, like_rows):
     """Merge follow+like rows, dedupe by id, highest reward first.
     Rows with an action other than follow/like are dropped."""

@@ -194,6 +194,26 @@ saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit
 <button class="save" id="t_btn" onclick="tambahAkun()"
 style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
 </div>
+<div class="settings"><h2>Import Sesi (instagrapi JSON)</h2>
+<p class="sub" style="margin:0 0 10px">Buat akun yang sesinya sudah
+ada di Termux / HP. Tanpa login password, sesi langsung dipakai.
+Jangan jalankan akun yang sama di HP dan VPS bersamaan.</p>
+<label>Username IG (tanpa @)<input id="i_user" autocomplete="off">
+</label>
+<label style="margin-top:10px">Tempel isi file session JSON
+<textarea id="i_json" placeholder="tempel session JSON di sini">
+</textarea></label>
+<label style="margin-top:10px">Atau pilih file session .json
+<input id="i_file" type="file" accept=".json,application/json">
+</label>
+<label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
+door/token/kd; boleh kosong, pasang belakangan)
+<textarea id="i_cookie"></textarea></label>
+<p class="warn">File session JSON itu akses login akun. Jangan
+dikirim ke siapa pun, jangan di-screenshot isinya.</p>
+<button class="save" id="i_btn" onclick="importSesi()"
+style="background:#2EE6A8;color:#05231A">IMPORT SESI</button>
+</div>
 <div class="settings"><h2>Backup Semua Akun</h2>
 <p class="warn">File export isinya akses login SEMUA akun.
 Jangan dikirim ke siapa pun.</p>
@@ -298,6 +318,23 @@ async function tambahAkun(){
  document.getElementById("t_totp").value="";
  await post("/api/tambah",body);
  btn.disabled=false;btn.textContent="LOGIN + TAMBAH AKUN";
+}
+async function importSesi(){
+ const btn=document.getElementById("i_btn");
+ const f=document.getElementById("i_file").files[0];
+ const teks=f?await f.text()
+  :document.getElementById("i_json").value.trim();
+ if(!teks){document.getElementById("msg").textContent=
+  "Tempel session JSON atau pilih file .json dulu.";return}
+ btn.disabled=true;btn.textContent="IMPORT...";
+ const body={username:document.getElementById("i_user").value.trim(),
+  text:teks,
+  cookie:document.getElementById("i_cookie").value.trim()};
+ document.getElementById("i_json").value="";
+ document.getElementById("i_cookie").value="";
+ document.getElementById("i_file").value="";
+ await post("/api/import-sesi",body);
+ btn.disabled=false;btn.textContent="IMPORT SESI";
 }
 function pasangCookie(nama){
  const c=prompt("Tempel cookie layanan buat "+nama+
@@ -462,6 +499,8 @@ def make_handler(engine, password):
                                  "penuh saat JALANKAN berikutnya."})
             elif path == "/api/tambah":
                 self._json(200, {"message": tambah_akun(engine, body)})
+            elif path == "/api/import-sesi":
+                self._json(200, {"message": import_sesi(engine, body)})
             elif path == "/api/cookie":
                 a = engine.store.find(body.get("username") or "")
                 if a is None:
@@ -543,6 +582,67 @@ def tambah_akun(engine, body):
     else:
         msg = (f"Login OK, {a['nama']} BELUM COOKIE. Tekan tombol "
                "Pasang/Ganti Cookie di kartunya.")
+    record_event(msg)
+    return msg
+
+
+def import_sesi(engine, body):
+    """Import one instagrapi session JSON, no password login.
+
+    Mirrors Android IgPy.importSesi: full JSON saved as settings so
+    the exact device/session is reused. Session content is never
+    logged or echoed back.
+    """
+    username = (body.get("username") or "").strip().lstrip("@")
+    teks = body.get("text") or ""
+    cookie = (body.get("cookie") or "").strip()
+    if not username:
+        return "Isi username dulu."
+    if not teks.strip():
+        return "Tempel session JSON atau pilih file .json dulu."
+    try:
+        sesi = eng.parse_session_json(teks)
+    except ValueError as e:
+        msg = f"Import sesi GAGAL: {e}."
+        record_event(f"[{username}] {msg}")
+        return msg
+    teks = ""
+    store = engine.store
+    a = store.find(username)
+    if a is None:
+        a = eng.normalize_account({"nama": username})
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+        store.accounts.append(a)
+    a["settings"] = sesi["settings"]
+    a["sessionid"] = sesi["sessionid"]
+    if sesi["ds_user_id"]:
+        a["ds_user_id"] = sesi["ds_user_id"]
+    if sesi["csrftoken"]:
+        a["csrftoken"] = sesi["csrftoken"]
+    if sesi["auth_token"]:
+        a["auth_token"] = sesi["auth_token"]
+    if sesi["mid"]:
+        a["mid"] = sesi["mid"]
+    if sesi["device"]:
+        # Keep the imported device identity; fill any missing half
+        # from the account's existing profile.
+        dev = dict(a.get("device") or {})
+        dev.update(sesi["device"])
+        a["device"] = dev
+    a["sesi_mati"] = False
+    store.save()
+    if cookie:
+        hasil = engine.pasang_cookie(a, cookie)
+        msg = f"Sesi {a['nama']} tersimpan. {hasil}"
+        if hasil.startswith("OK"):
+            msg += " Status LENGKAP, tekan JALANKAN."
+    elif eng.account_state(a) == "LENGKAP":
+        msg = (f"Sesi {a['nama']} tersimpan, sudah LENGKAP. "
+               "Tekan JALANKAN.")
+    else:
+        msg = (f"Sesi {a['nama']} tersimpan, BELUM COOKIE. Tekan "
+               "tombol Pasang/Ganti Cookie di kartunya.")
     record_event(msg)
     return msg
 
