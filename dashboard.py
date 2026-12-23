@@ -114,7 +114,7 @@ content="width=device-width,initial-scale=1">
 <title>Panel Tugas</title><style>
 *{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
 font-family:system-ui,sans-serif;padding:18px 14px 90px}
-.wrap{max-width:640px;margin:0 auto}
+.wrap{max-width:1100px;margin:0 auto}
 .head{display:flex;justify-content:space-between;align-items:center}
 h1{margin:0;font-size:30px}
 .pill{border:1px solid #2EE6A8;color:#2EE6A8;border-radius:999px;
@@ -162,7 +162,8 @@ font-size:16px}
 .save{width:100%;margin-top:12px;padding:12px;border:0;
 border-radius:12px;background:#263242;color:#F2F6FA;font-weight:700}
 #msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:10px 0}
-.empty{color:#8B98A9;text-align:center;padding:30px 0}
+.empty{color:#8B98A9;text-align:center;padding:30px 0;
+grid-column:1/-1}
 textarea{width:100%;margin-top:5px;padding:11px;border-radius:11px;
 border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
 font-size:14px;min-height:70px}
@@ -174,6 +175,22 @@ background:#263242;color:#F2F6FA;font-size:13px;font-weight:700}
 .ev{color:#8B98A9;font-size:13px;padding:7px 0;
 border-bottom:1px solid #1E2A3A;word-break:break-word}
 .ev b{color:#F2F6FA;font-weight:600}
+#cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
+align-items:start}
+#cards .card{margin:0;padding:12px;border-radius:14px;min-width:0}
+#cards .avatar{width:36px;height:36px;flex:0 0 36px;font-size:16px}
+#cards .row{gap:8px}
+#cards .name{font-size:13px}
+#cards .st{padding:3px 8px;font-size:11px}
+#cards .bar{margin:9px 0 3px}
+#cards .prog{font-size:12px}
+#cards .meta,#cards .target,#cards .info{font-size:12px}
+#cards .cardbtns{flex-wrap:wrap;gap:6px}
+#cards .cardbtns button{flex:1 1 100%;padding:8px 4px;font-size:12px}
+@media(min-width:900px){
+#cards{grid-template-columns:repeat(3,1fr);gap:12px}
+#cards .cardbtns button{flex:1 1 30%}
+}
 </style></head><body><div class="wrap">
 <div class="head"><h1>Panel Tugas</h1><span class="pill" id="aktif">…</span>
 </div>
