@@ -566,6 +566,157 @@ with tempfile.TemporaryDirectory() as td:
         and any("proxy mati, retry tanpa ganti IP" in k
                 for k in kejadian))
 
+# auto-WD: wallet dari API cabinet/wallet, balance >$0.10 submit
+WALLET_DUMMY = "0x" + "ab" * 20
+WALLET_API = "0x" + "cd" * 20
+cek("wd_amount floor sen, tepat 0.10 belum",
+    eng.wd_amount(0.1499) == 0.14 and eng.wd_amount(0.1001) == 0.10
+    and eng.wd_amount(0.10) is None and eng.wd_amount(0.05) is None
+    and eng.wd_amount(None) is None)
+cek("wallet valid + mask ujung saja",
+    eng.wallet_valid(WALLET_DUMMY)
+    and not eng.wallet_valid("0x123")
+    and eng.mask_wallet(WALLET_DUMMY) == "...ababab"
+    and eng.wd_public({"wd_auto": True, "wd_wallet": WALLET_DUMMY})
+    == {"wd_auto": True, "wd_wallet_set": True,
+        "wd_wallet_masked": "...ababab"})
+cek("Auto WD default ON",
+    eng.DEFAULT_SETTINGS["wd_auto"] is True)
+# parse cabinet/wallet dummy (bentuk respons asli terbukti)
+cab = {"ok": True, "restricted": False, "balance": 0.1499,
+       "withdraw": {"paused": False, "cooldown_until": None,
+                    "problem": None,
+                    "email": {"required": True, "verified": True},
+                    "methods": [{"id": "usdt_bep20", "min": 0.1}],
+                    "last": {"usdt_bep20": WALLET_DUMMY},
+                    "addresses": {"usdt_bep20": {
+                        "address": WALLET_API, "used": True}}},
+       "payouts": {"waiting": {"n": 0, "sum": 0}, "pending": 0,
+                   "paid": {"n": 1, "sum": 0.14}}}
+info = eng.cabinet_wallet_info(cab)
+cek("cabinet: balance + wallet addresses menang atas last",
+    info == {"balance": 0.1499, "wallet": WALLET_API,
+             "blocked": ""})
+cab2 = {"ok": True, "balance": 0.5, "withdraw": {
+    "last": {"usdt_bep20": WALLET_DUMMY}}}
+cek("cabinet: fallback wallet dari last",
+    eng.cabinet_wallet_info(cab2)["wallet"] == WALLET_DUMMY)
+for nama_c, mut in [
+        ("restricted", {"restricted": True}),
+        ("paused", {"withdraw": {"paused": True}}),
+        ("problem", {"withdraw": {"problem": "cek manual"}}),
+        ("cooldown", {"withdraw": {
+            "cooldown_until": "2999-01-01T00:00:00Z"}}),
+        ("email", {"withdraw": {"email": {
+            "required": True, "verified": False}}})]:
+    r = {"ok": True, "balance": 0.5, "withdraw": {}}
+    r.update(mut)
+    if "withdraw" in mut:
+        r["withdraw"] = mut["withdraw"]
+    cek(f"cabinet blocked: {nama_c}",
+        eng.cabinet_wallet_info(r)["blocked"] != "")
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account(
+        {"nama": "wd1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "balance": 0.1499})
+    acc["_rt"] = {"status": "jeda", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc)
+    kejadian = []
+    e = eng.Engine(st, kejadian.append)
+    kirim, gets = [], []
+    state = {"bal": 0.1499, "wallet": WALLET_API, "blocked": ""}
+
+    def get_cab(a, path, referer=None):
+        gets.append((path, referer))
+        wd = {"paused": state["blocked"] == "paused",
+              "addresses": {"usdt_bep20": {
+                  "address": state["wallet"]}}}
+        return {"ok": True, "balance": state["bal"],
+                "restricted": state["blocked"] == "restricted",
+                "withdraw": wd}
+    e._get = get_cab
+
+    def post_wd(a, path, body=None, referer=None):
+        kirim.append((path, body, referer))
+        state["bal"] = 0.0099
+        return {"ok": True, "repeated": False,
+                "withdrawalId": 4242, "amount": body["amount"],
+                "fee": 0, "netAmount": body["amount"],
+                "holdUntil": "2026-12-24 03:00:00",
+                "message": "Withdrawal request submitted"}
+    e._post = post_wd
+    # tanpa override: wallet diambil dari API, langsung submit
+    st.settings.update(wd_auto=True, wd_wallet="")
+    hasil = e._withdraw(acc)
+    cek("WD wallet dari API submit $0.14 body benar",
+        hasil["status"] == "ok" and len(kirim) == 1
+        and gets[0] == ("/api/cabinet/wallet", "/wallet")
+        and kirim[0][1] == {"amount": 0.14, "method": "usdt_bep20",
+                            "wallet_address": WALLET_API, "key": ""}
+        and acc["wd_last_id"] == 4242
+        and any("WD terkirim $0.14 ke ...cdcdcd (ID 4242)" in k
+                for k in kejadian)
+        and WALLET_API not in " ".join(kejadian))
+    # balance sisa di bawah ambang: rearm + skip
+    cek("WD balance <=0.10 dilewati + rearm",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1
+        and acc["wd_armed"] is True)
+    # wallet belum terdaftar di pr.social: skip + log jelas
+    state.update(bal=0.50, wallet="")
+    cek("WD wallet belum terdaftar dilewati",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1
+        and any("wallet belum terdaftar di pr.social" in k
+                for k in kejadian))
+    # paused/restricted: ditunda, tidak submit
+    state.update(wallet=WALLET_API, blocked="paused")
+    cek("WD paused ditunda",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1
+        and any("WD ditunda" in k for k in kejadian))
+    state["blocked"] = "restricted"
+    cek("WD restricted ditunda",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1)
+    state["blocked"] = ""
+    # auto mati: skip
+    st.settings.update(wd_auto=False)
+    cek("WD auto mati dilewati",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1)
+    # override menang atas wallet API
+    st.settings.update(wd_auto=True, wd_wallet=WALLET_DUMMY)
+    state["bal"] = 0.25
+    hasil = e._withdraw(acc)
+    cek("WD override menang atas wallet API",
+        hasil["status"] == "ok"
+        and kirim[-1][1]["wallet_address"] == WALLET_DUMMY)
+    # repeated: tercatat, submit berikutnya ditahan
+    state["bal"] = 0.25
+    e._post = lambda a, path, body=None, referer=None: {
+        "ok": True, "repeated": True, "withdrawalId": 4242,
+        "amount": 0.25, "message": "already"}
+    hasil = e._withdraw(acc)
+    cek("WD repeated tercatat, submit berikutnya ditahan",
+        hasil["status"] == "ok"
+        and any("sudah pernah diajukan" in k for k in kejadian)
+        and e._withdraw(acc)["status"] == "skip")
+    # insufficient: error code + balance respons + cooldown
+    acc.update(wd_armed=True, wd_error_time=0)
+    state["bal"] = 0.20
+    e._post = lambda a, path, body=None, referer=None: {
+        "error": "Insufficient balance",
+        "code": "INSUFFICIENT_BALANCE", "balance": 0.0037}
+    hasil = e._withdraw(acc)
+    cek("WD insufficient: error + balance diperbarui + cooldown",
+        hasil["status"] == "error" and acc["balance"] == 0.0037
+        and any("INSUFFICIENT_BALANCE" in k for k in kejadian)
+        and e._withdraw(acc)["status"] == "skip")
+    # export tidak bawa override, import mempertahankan lokal
+    cek("export tidak bawa wallet override",
+        WALLET_DUMMY not in st.export_json())
+    st.import_json(st.export_json())
+    cek("import mempertahankan wallet override lokal",
+        st.settings["wd_wallet"] == WALLET_DUMMY)
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

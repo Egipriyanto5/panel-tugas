@@ -195,7 +195,22 @@ Telegram diisi).
    lalu dijalankan lagi. Password proxy hanya disimpan di server,
    tidak ditampilkan lagi, dan tidak ikut file export; kosongkan
    kolomnya kalau tidak mau mengganti yang sudah tersimpan.
-9. Kalau halaman tidak kebuka padahal log bilang jalan: buka port
+9. **Auto WD (USDT BEP20)** nyala secara bawaan, tanpa isi
+   apa-apa: wallet tujuan diambil otomatis dari wallet yang
+   terdaftar di akun pr.social itu sendiri (pastikan tiap akun
+   sudah daftar wallet di halaman Dompet pr.social). Balance
+   akun lewat **$0.10**, panel langsung withdraw otomatis
+   (jumlah dibulatkan ke bawah ke sen), tanpa tombol manual.
+   Dicek tiap balance diperbarui, sesudah tugas, tiap **CEK**,
+   dan berkala tiap 5 menit; hasilnya (jumlah + ID withdrawal,
+   wallet tersamar) muncul di Kejadian terakhir. Akun yang
+   withdraw-nya di-pause/cooldown/dibatasi otomatis ditunda.
+   Di Setting ada kolom **Wallet override** opsional kalau mau
+   semua akun WD ke satu wallet lain (isi `HAPUS` buat
+   menghapus override); override hanya disimpan di server dan
+   **tidak ikut file export**. Matikan lewat centang
+   **Auto WD NYALA** lalu SIMPAN SETTING.
+10. Kalau halaman tidak kebuka padahal log bilang jalan: buka port
    TCP `18081` di firewall Tencent Cloud (inbound dari `0.0.0.0/0`).
 
 Muse bisa bantu memantau dashboard ini: kasih tahu Muse alamatnya

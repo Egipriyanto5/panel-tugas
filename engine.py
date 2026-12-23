@@ -9,9 +9,14 @@ Mirrors the Android app Engine.java:
 - 429/connection errors: auto-rotate proxy IP + retry same task
   (max 3 rotations/task; FeedbackRequired/challenge still STOP)
 - balance/A/R refresh hourly, /cek forces it
+- auto-WD pr.social: balance > $0.10 -> withdraw USDT BEP20 to the
+  wallet registered on that pr.social account (GET cabinet/wallet;
+  toggle default ON; optional override wallet never exported/logged)
 """
+import datetime
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -43,6 +48,16 @@ DEFAULT_SETTINGS = {
     "proxy_port": 823,
     "proxy_user": "",
     "proxy_pass": "",
+    # Auto-WD pr.social (USDT BEP20). Default ON: the wallet is
+    # fetched per account from GET /api/cabinet/wallet (the address
+    # registered on that pr.social account), no manual fill needed.
+    # wd_wallet is an OPTIONAL override for all accounts; it lives
+    # server-side only: never in /api/status (masked ending only),
+    # logs, events, or the export file. wd_auto_v2 marks the
+    # one-time migration that switched existing installs ON.
+    "wd_auto": True,
+    "wd_wallet": "",
+    "wd_auto_v2": False,
 }
 
 
@@ -137,6 +152,99 @@ def perlu_ganti_ip(info):
     teks = str(info or "")
     return bool(_ROTASI_IP.search(teks)
                 and not _JANGAN_ROTASI.search(teks))
+
+
+# ---------- auto-WD (pure helpers, unit-tested) ----------
+# Proven live: POST /api/wallet/withdraw {amount, method:
+# "usdt_bep20", wallet_address, key:""} with door/token/kd cookies.
+# key empty is accepted (idempotency marker, not a secret).
+WD_MIN = 0.10
+WD_ERROR_COOLDOWN = 3600   # auto-WD retry delay after an error
+_WALLET_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def clean_wallet(s):
+    return _clean_field(s)
+
+
+def wallet_valid(s):
+    return bool(_WALLET_RE.match(clean_wallet(s)))
+
+
+def mask_wallet(s):
+    """Masked ending only, safe for status/kejadian/UI."""
+    w = clean_wallet(s)
+    return ("..." + w[-6:]) if len(w) >= 6 else ""
+
+
+def wd_amount(balance):
+    """Withdraw amount: floor to cents. Trigger is balance
+    strictly over $0.10 (Egi); exactly $0.10 waits."""
+    try:
+        bal = float(balance)
+    except (TypeError, ValueError):
+        return None
+    if bal <= WD_MIN:
+        return None
+    amount = math.floor((bal + 1e-9) * 100) / 100
+    return amount if amount >= WD_MIN else None
+
+
+def wd_public(settings):
+    """WD settings safe to show: toggle + masked wallet ending."""
+    return {
+        "wd_auto": bool(settings.get("wd_auto")),
+        "wd_wallet_set": bool(clean_wallet(settings.get("wd_wallet"))),
+        "wd_wallet_masked": mask_wallet(settings.get("wd_wallet")),
+    }
+
+
+def _parse_waktu(v):
+    """ISO/space datetime -> epoch, or 0. Naive treated as UTC."""
+    if not v:
+        return 0
+    try:
+        dt = datetime.datetime.fromisoformat(
+            str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def cabinet_wallet_info(r, now=None):
+    """Parse GET /api/cabinet/wallet (proven live shape).
+
+    Returns {balance, wallet, blocked}: wallet = registered
+    usdt_bep20 address (addresses.*.address, fallback last.*),
+    blocked = reason string when WD must wait (restricted /
+    paused / problem / cooldown / email unverified), else "".
+    """
+    now = time.time() if now is None else now
+    r = r if isinstance(r, dict) else {}
+    wd = r.get("withdraw") or {}
+    addr = ((wd.get("addresses") or {}).get("usdt_bep20") or {})
+    wallet = clean_wallet(addr.get("address")
+                          or (wd.get("last") or {}).get("usdt_bep20"))
+    try:
+        bal = float(r.get("balance"))
+    except (TypeError, ValueError):
+        bal = None
+    blocked = ""
+    if r.get("restricted"):
+        blocked = "akun dibatasi (restricted)"
+    elif wd.get("paused"):
+        blocked = "withdraw lagi di-pause pr.social"
+    elif wd.get("problem"):
+        blocked = f"withdraw bermasalah: {str(wd['problem'])[:80]}"
+    elif _parse_waktu(wd.get("cooldown_until")) > now:
+        blocked = f"cooldown sampai {wd['cooldown_until']}"
+    else:
+        email = wd.get("email") or {}
+        if email.get("required") and not email.get("verified"):
+            blocked = "email belum terverifikasi"
+    return {"balance": bal, "wallet": wallet, "blocked": blocked}
 
 
 # ---------- pure helpers (unit-tested) ----------
@@ -361,6 +469,11 @@ class Store:
                 self.data["accounts"] = loaded.get("accounts") or []
             except Exception:
                 pass
+        if not self.data["settings"].get("wd_auto_v2"):
+            # Wallet now comes from the pr.social API per account,
+            # so Auto WD defaults ON even on existing installs.
+            self.data["settings"]["wd_auto"] = True
+            self.data["settings"]["wd_auto_v2"] = True
         for a in self.data["accounts"]:
             a.setdefault("enabled", True)
             a["proxy_salt"] = _salt(a.get("proxy_salt"))
@@ -396,9 +509,10 @@ class Store:
 
     def export_json(self):
         with self.lock:
-            # Proxy password never leaves the server, even in backup.
+            # Proxy password and WD wallet never leave the server,
+            # even in backup.
             settings = {k: v for k, v in self.settings.items()
-                        if k != "proxy_pass"}
+                        if k not in ("proxy_pass", "wd_wallet")}
             return json.dumps({
                 "app": "Panel Tugas", "backupVersion": 1,
                 "exportedAt": int(time.time() * 1000),
@@ -434,9 +548,11 @@ class Store:
                     root.get("settings"), dict):
                 for k in DEFAULT_SETTINGS:
                     if k in root["settings"]:
-                        # Export strips proxy_pass; an empty/missing
-                        # one on import keeps the saved password.
-                        if k == "proxy_pass" and not root["settings"][k]:
+                        # Export strips proxy_pass/wd_wallet; an
+                        # empty/missing one on import keeps the
+                        # saved value.
+                        if k in ("proxy_pass", "wd_wallet") \
+                                and not root["settings"][k]:
                             continue
                         self.settings[k] = root["settings"][k]
             self.save()
@@ -474,6 +590,16 @@ def normalize_account(row):
         # which keeps the legacy sticky IP. Export/import keep it.
         "proxy_salt": _salt(row.get("proxy_salt")
                              or row.get("proxySalt")),
+        # Last WD submit (double-submit/cooldown guard). Persisted
+        # + exported; holds no wallet address.
+        "wd_last_time": row.get("wd_last_time") or 0,
+        "wd_last_id": row.get("wd_last_id") or "",
+        "wd_last_amount": row.get("wd_last_amount") or 0,
+        "wd_error_time": row.get("wd_error_time") or 0,
+        # Rearm guard: after a submit, no new auto-WD until the
+        # balance is seen back at/below $0.10 (it drops after WD),
+        # so a rebuilt balance withdraws immediately, no 6h wait.
+        "wd_armed": row.get("wd_armed", True) is not False,
     }
     if not a["settings"] and row.get("pySettings"):
         try:
@@ -499,12 +625,16 @@ class Engine:
         self.aktif = {}          # nama -> run generation of its worker
         self.threads = {}        # nama -> worker Thread (alive guard)
         self.exec_locks = {}     # nama -> Lock around IG execution
+        self.wd_locks = {}       # nama -> Lock around WD submit
         self.stop_akun = {}      # nama -> Event, per-account stop
         self.restart_akun = set()  # nama pending GANTI IP restart
         self.generation = 0      # bumped on global stop / fresh start
         self.lock = threading.RLock()
         self.sem = threading.Semaphore(store.settings["paralel"])
         self.rnd = random.Random()
+        # Periodic auto-WD sweep (in addition to balance refresh /
+        # CEK triggers). No-op while wd_auto is off.
+        threading.Thread(target=self._wd_loop, daemon=True).start()
 
     def proxy_url_for(self, a):
         """Sticky residential proxy for this account's IG traffic,
@@ -514,34 +644,51 @@ class Engine:
                          a.get("proxy_salt", 0))
 
     # pr.social HTTP (always direct, never via proxy)
-    def _headers(self, a, html=False):
+    def _headers(self, a, html=False, referer=None):
         return {
             "accept": "text/html" if html else "*/*",
             "content-type": "application/json",
             "origin": BASE,
-            "referer": BASE + ("/wallet" if html else "/tasks"),
+            "referer": BASE + (referer or ("/wallet" if html
+                                           else "/tasks")),
             "user-agent": UA,
             "cookie": f"door={a.get('cookie_door') or 'new'}; "
                       f"token={a.get('cookie_token', '')}; "
                       f"kd={a.get('cookie_kd', '')}",
         }
 
-    def _get(self, a, path):
-        r = requests.get(BASE + path, headers=self._headers(a), timeout=30)
+    def _get(self, a, path, referer=None):
+        r = requests.get(BASE + path,
+                         headers=self._headers(a, referer=referer),
+                         timeout=30)
         try:
             return r.json()
         except Exception:
             raise Exception(f"HTTP {r.status_code} bukan JSON: "
                             f"{r.text[:120]!r}")
 
-    def _post(self, a, path, body=None):
-        r = requests.post(BASE + path, headers=self._headers(a),
+    def _post(self, a, path, body=None, referer=None):
+        r = requests.post(BASE + path,
+                          headers=self._headers(a, referer=referer),
                           json=body or {}, timeout=30)
         try:
             return r.json()
         except Exception:
             raise Exception(f"HTTP {r.status_code} bukan JSON: "
                             f"{r.text[:120]!r}")
+
+    def fetch_cabinet_wallet(self, a):
+        """Fresh balance + registered wallet + WD blockers."""
+        r = self._get(a, "/api/cabinet/wallet", referer="/wallet")
+        if not r.get("ok"):
+            raise Exception("cabinet/wallet ditolak: "
+                            + str(r.get("code") or r.get("error")
+                                  or "tidak ok")[:80])
+        info = cabinet_wallet_info(r)
+        if info["balance"] is not None:
+            a["balance"] = info["balance"]
+            a["balance_time"] = time.time()
+        return info
 
     def fetch_profile(self, a):
         r = self._get(a, "/api/cabinet/profile")
@@ -594,8 +741,10 @@ class Engine:
 
     def ambil_balance(self, a, force=False):
         now = time.time()
+        s = self.store.settings
+        ttl = 300 if s.get("wd_auto") else 3600
         if a.get("balance", -1) >= 0 and not force \
-                and now - a.get("balance_time", 0) < 3600:
+                and now - a.get("balance_time", 0) < ttl:
             return a["balance"]
         r = requests.get(BASE + "/dashboard",
                          headers=self._headers(a, html=True), timeout=30)
@@ -616,6 +765,198 @@ class Engine:
             except Exception:
                 pass
         self.store.save()
+        # Fresh balance in hand: auto-WD right away if it qualifies.
+        self.maybe_auto_wd(a)
+
+    # ---------- withdraw pr.social ----------
+    def _wd_lock(self, nama):
+        with self.lock:
+            return self.wd_locks.setdefault(nama, threading.Lock())
+
+    def maybe_auto_wd(self, a):
+        """Auto-WD trigger after balance refresh / CEK / task.
+        Silent skip when off or balance <= $0.10. Wallet itself is
+        resolved from the API inside _withdraw."""
+        s = self.store.settings
+        if not s.get("wd_auto"):
+            return None
+        if wd_amount(a.get("balance")) is None:
+            if not a.get("wd_armed", True):
+                a["wd_armed"] = True    # balance dropped: rearm
+                self.store.save()
+            return None
+        return self._withdraw(a)
+
+    def _wd_loop(self):
+        """Frequent sweep: prompt submit when an approval pushes
+        balance over $0.10, incl. STOP/dimatikan accounts whose
+        worker no longer refreshes balance."""
+        while True:
+            time.sleep(300)
+            try:
+                s = self.store.settings
+                if not s.get("wd_auto"):
+                    continue
+                for a in list(self.store.accounts):
+                    if account_state(a) != "LENGKAP":
+                        continue
+                    if wd_amount(a.get("balance")):
+                        self._withdraw(a)
+                    elif time.time() - (a.get("balance_time") or 0) \
+                            > 900:
+                        try:
+                            self.ambil_balance(a, force=True)
+                        except Exception:
+                            continue
+                        self.maybe_auto_wd(a)
+            except Exception:
+                pass
+
+    def auto_wd_semua(self):
+        """Background sweep, e.g. right after Auto WD is switched
+        on in Setting. Returns immediately."""
+        def run():
+            hasil = [self._withdraw(a)
+                     for a in list(self.store.accounts)
+                     if account_state(a) == "LENGKAP"]
+            terkirim = sum(1 for h in hasil if h["status"] == "ok")
+            if terkirim:
+                self.notify(f"Auto WD: {terkirim} akun terkirim.")
+        threading.Thread(target=run, daemon=True).start()
+        return "Auto WD dicek buat semua akun."
+
+    def _withdraw(self, a):
+        """One auto-WD attempt. Returns {status, message, amount}.
+        status: ok | skip | error. Never logs the full wallet."""
+        s = self.store.settings
+        override = clean_wallet(s.get("wd_wallet"))
+        nama = a["nama"]
+        if not s.get("wd_auto"):
+            return {"status": "skip", "amount": 0,
+                    "message": f"[{nama}] Auto WD mati."}
+        if override and not wallet_valid(override):
+            return {"status": "skip", "amount": 0, "message":
+                    f"[{nama}] WD dilewati: wallet override di "
+                    "Setting tidak valid (harus 0x + 40 karakter "
+                    "hex); kosongkan buat pakai wallet pr.social."}
+        if not (a.get("cookie_kd") and a.get("cookie_token")):
+            return {"status": "skip", "amount": 0, "message":
+                    f"[{nama}] WD dilewati: cookie belum terpasang."}
+        if time.time() - (a.get("wd_error_time") or 0) \
+                < WD_ERROR_COOLDOWN:
+            return {"status": "skip", "amount": 0, "message":
+                    f"[{nama}] WD dilewati: cooldown sesudah "
+                    "error terakhir."}
+        lock = self._wd_lock(nama)
+        if not lock.acquire(blocking=False):
+            return {"status": "skip", "amount": 0, "message":
+                    f"[{nama}] WD lagi jalan, tidak dobel submit."}
+        try:
+            try:
+                info = self.fetch_cabinet_wallet(a)
+            except Exception as e:
+                msg = (f"[{nama}] WD gagal cek wallet/balance: "
+                       f"{type(e).__name__}: {str(e)[:100]}")
+                a["wd_error_time"] = time.time()
+                self.store.save()
+                self.notify(msg)
+                return {"status": "error", "amount": 0,
+                        "message": msg}
+            bal = info["balance"]
+            if bal is None:
+                bal = a.get("balance") or 0
+            if info["blocked"]:
+                self.store.save()
+                msg = f"[{nama}] WD ditunda: {info['blocked']}."
+                self.notify(msg)
+                return {"status": "skip", "amount": 0,
+                        "message": msg}
+            wallet = override or info["wallet"]
+            if not wallet:
+                self.store.save()
+                msg = (f"[{nama}] WD dilewati: wallet belum "
+                       "terdaftar di pr.social (daftar dulu di "
+                       "halaman Dompet akun itu).")
+                self.notify(msg)
+                return {"status": "skip", "amount": 0,
+                        "message": msg}
+            if not wallet_valid(wallet):
+                self.store.save()
+                msg = (f"[{nama}] WD dilewati: wallet terdaftar "
+                       "di pr.social tidak valid.")
+                self.notify(msg)
+                return {"status": "skip", "amount": 0,
+                        "message": msg}
+            amount = wd_amount(bal)
+            if amount is None:
+                a["wd_armed"] = True
+                self.store.save()
+                return {"status": "skip", "amount": 0, "message":
+                        f"[{nama}] WD dilewati: balance "
+                        f"${bal:.4f} belum lewat $0.10."}
+            if not a.get("wd_armed", True):
+                # Submitted already and balance never dropped back:
+                # do not submit twice for the same money.
+                return {"status": "skip", "amount": 0, "message":
+                        f"[{nama}] WD dilewati: sudah submit, "
+                        "nunggu balance turun dulu."}
+            try:
+                r = self._post(a, "/api/wallet/withdraw", {
+                    "amount": amount, "method": "usdt_bep20",
+                    "wallet_address": wallet, "key": "",
+                }, referer="/wallet")
+            except Exception as e:
+                msg = (f"[{nama}] WD gagal kirim: "
+                       f"{type(e).__name__}: {str(e)[:120]}")
+                a["wd_error_time"] = time.time()
+                self.store.save()
+                self.notify(msg)
+                return {"status": "error", "amount": 0,
+                        "message": msg}
+            if r.get("ok"):
+                a["wd_last_time"] = time.time()
+                a["wd_last_id"] = r.get("withdrawalId") or ""
+                a["wd_last_amount"] = r.get("amount") or amount
+                a["wd_error_time"] = 0
+                a["wd_armed"] = False
+                # Refresh balance; fall back to subtracting locally.
+                try:
+                    self.fetch_cabinet_wallet(a)
+                except Exception:
+                    a["balance"] = max(0.0, bal - amount)
+                    a["balance_time"] = time.time()
+                if wd_amount(a.get("balance")) is None:
+                    a["wd_armed"] = True
+                self.store.save()
+                sudah = bool(r.get("repeated"))
+                msg = (f"[{nama}] WD "
+                       + ("sudah pernah diajukan" if sudah
+                          else "terkirim")
+                       + f" ${float(a['wd_last_amount']):.2f} ke "
+                         f"{mask_wallet(wallet)}"
+                       + (f" (ID {a['wd_last_id']})"
+                          if a["wd_last_id"] else "")
+                       + (f", hold sampai {r['holdUntil']}"
+                          if r.get("holdUntil") else ""))
+                self.notify(msg)
+                return {"status": "ok", "amount": amount,
+                        "message": msg}
+            code = r.get("code") or r.get("error") or "ditolak"
+            if r.get("balance") is not None:
+                try:
+                    a["balance"] = float(r["balance"])
+                    a["balance_time"] = time.time()
+                except (TypeError, ValueError):
+                    pass
+            a["wd_error_time"] = time.time()
+            self.store.save()
+            msg = f"[{nama}] WD ditolak: {code}"
+            if r.get("balance") is not None:
+                msg += f" (balance ${a['balance']:.4f})"
+            self.notify(msg)
+            return {"status": "error", "amount": 0, "message": msg}
+        finally:
+            lock.release()
 
     def pasang_cookie(self, a, teks):
         cookies = parse_cookie(teks)

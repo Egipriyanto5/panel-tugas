@@ -74,7 +74,7 @@ def status_dict(engine):
         "settings": {"paralel": s["paralel"], "max_jam": s["max_jam"],
                      "max_hari": s["max_hari"],
                      "jeda_menit": s["jeda_menit"],
-                     **eng.proxy_public(s)},
+                     **eng.proxy_public(s), **eng.wd_public(s)},
         "accounts": accounts,
         "telegram_on": TELEGRAM_ON,
         "events": [{"time": int(t), "text": x}
@@ -249,7 +249,8 @@ style="background:#2EE6A8;color:#05231A">IMPORT SESI</button>
 </div>
 <div class="settings"><h2>Backup Semua Akun</h2>
 <p class="warn">File export isinya akses login SEMUA akun.
-Jangan dikirim ke siapa pun.</p>
+Jangan dikirim ke siapa pun. Wallet WD tidak ikut export,
+demi keamanan.</p>
 <button class="save" onclick="exportAkun()">EXPORT SEMUA AKUN
 (download file)</button>
 <label style="margin-top:12px">Import file backup (dari aplikasi
@@ -291,6 +292,25 @@ placeholder="isi password proxy"></label>
 <p class="warn" id="proxy_pass_note">Password proxy hanya disimpan
 di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak
 mau mengganti yang sudah tersimpan.</p>
+<h2 style="margin-top:18px">Auto WD (USDT BEP20)</h2>
+<p class="sub" style="margin:0 0 10px">Balance akun lewat
+$0.10, panel langsung otomatis withdraw (jumlah dibulatkan
+ke bawah ke sen), tanpa tombol manual. Wallet tujuan diambil
+otomatis dari wallet yang terdaftar di akun pr.social itu
+sendiri, jadi tidak perlu isi apa-apa. Dicek tiap balance
+diperbarui, sesudah tugas, tiap CEK, dan berkala tiap
+5 menit.</p>
+<label style="display:flex;align-items:center;gap:10px">
+<input id="s_wd_auto" type="checkbox" style="width:auto">
+Auto WD NYALA</label>
+<label style="margin-top:10px">Wallet override (OPSIONAL,
+kosong = pakai wallet pr.social tiap akun; isi HAPUS buat
+menghapus override)
+<input id="s_wd_wallet" autocomplete="off"
+placeholder="kosong = wallet pr.social tiap akun"></label>
+<p class="warn" id="wd_wallet_note">Override hanya disimpan di
+server, yang ditampilkan cuma ujungnya, dan tidak ikut file
+export. Pastikan jaringan BEP20, salah wallet dana bisa hilang.</p>
 <button class="save" onclick="saveSettings()">SIMPAN SETTING
 </button>
 <button class="save" id="proxy_test_btn" onclick="tesProxy()"
@@ -322,7 +342,13 @@ async function refresh(){
     !!d.settings.proxy_on;
    if(d.settings.proxy_pass_set)
     document.getElementById("s_proxy_pass").placeholder=
-     "•••••• tersimpan (kosongkan = tidak diganti)";}
+     "•••••• tersimpan (kosongkan = tidak diganti)";
+   document.getElementById("s_wd_auto").checked=
+    !!d.settings.wd_auto;
+   if(d.settings.wd_wallet_set)
+    document.getElementById("s_wd_wallet").placeholder=
+     "override aktif "+d.settings.wd_wallet_masked+
+     " tersimpan (kosongkan = tidak diganti)";}
   const box=document.getElementById("cards");
   if(!d.accounts.length){box.innerHTML=
    '<div class="empty">Belum ada akun. Isi form Tambah Akun di bawah.</div>';
@@ -386,6 +412,9 @@ function saveSettings(){
  body.proxy_user=document.getElementById("s_proxy_user").value.trim();
  body.proxy_pass=document.getElementById("s_proxy_pass").value;
  document.getElementById("s_proxy_pass").value="";
+ body.wd_auto=document.getElementById("s_wd_auto").checked;
+ body.wd_wallet=document.getElementById("s_wd_wallet").value.trim();
+ document.getElementById("s_wd_wallet").value="";
  post("/api/settings",body);
 }
 async function tesProxy(){
@@ -615,9 +644,48 @@ def make_handler(engine, password):
                         and body["proxy_pass"].strip():
                     store.settings["proxy_pass"] = \
                         body["proxy_pass"].strip()
+                # Auto WD: wallet comes from the pr.social API per
+                # account; wd_wallet is an optional override.
+                # Empty field = keep override, "HAPUS" = clear it.
+                wd_baru = False
+                wd_msg = ""
+                if isinstance(body.get("wd_auto"), bool):
+                    store.settings["wd_auto"] = body["wd_auto"]
+                if isinstance(body.get("wd_wallet"), str) \
+                        and body["wd_wallet"].strip():
+                    if body["wd_wallet"].strip().upper() == "HAPUS":
+                        store.settings["wd_wallet"] = ""
+                        wd_baru = True
+                    else:
+                        wallet = eng.clean_wallet(body["wd_wallet"])
+                        if eng.wallet_valid(wallet):
+                            store.settings["wd_wallet"] = wallet
+                            wd_baru = True
+                        else:
+                            wd_msg = (" PERHATIAN: wallet override "
+                                      "tidak valid (harus 0x + 40 "
+                                      "karakter hex), tidak "
+                                      "disimpan.")
                 store.save()
                 msg = ("Setting disimpan. Berlaku mulai akun "
                        "dijalankan berikutnya.")
+                if store.settings.get("wd_auto"):
+                    if eng.clean_wallet(
+                            store.settings.get("wd_wallet")):
+                        msg += (" Auto WD NYALA ke wallet override ("
+                                + eng.mask_wallet(
+                                    store.settings["wd_wallet"])
+                                + "): balance lewat $0.10 langsung "
+                                  "withdraw.")
+                    else:
+                        msg += (" Auto WD NYALA: balance lewat "
+                                "$0.10 langsung withdraw ke wallet "
+                                "pr.social tiap akun.")
+                    if wd_baru:
+                        engine.auto_wd_semua()
+                else:
+                    msg += " Auto WD MATI."
+                msg += wd_msg
                 if store.settings.get("proxy_on") and not \
                         eng.proxy_url(store.settings):
                     msg += (" PERHATIAN: proxy NYALA tapi belum "
