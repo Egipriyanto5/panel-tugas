@@ -111,41 +111,6 @@ border-radius:14px;background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#052
 font-weight:800;box-shadow:0 10px 24px rgba(46,230,168,.28)}
 button:active{transform:scale(.98)}
 .err{color:#FF7A7A;font-size:14px;margin:12px 0 0}
-.stickyhead{position:sticky;top:0;z-index:60;padding-top:8px;
-background:linear-gradient(180deg,rgba(7,11,18,.97) 82%,rgba(7,11,18,0))}
-.tabs{display:flex;gap:8px;margin:0 0 14px}
-.tabs button{flex:1;padding:12px 2px;border-radius:14px;cursor:pointer;
-border:1px solid rgba(255,255,255,.1);background:rgba(18,26,38,.8);
-color:#93A4B8;font-size:14px;font-weight:800;transition:filter .15s}
-.tabs button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);
-color:#05231A;border:0;box-shadow:0 8px 22px rgba(46,230,168,.25)}
-.tabpanel{display:none}.tabpanel.on{display:block}
-.searchbar{margin:0 0 10px}
-.chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
-.chips button{padding:8px 14px;border-radius:999px;cursor:pointer;
-border:1px solid rgba(255,255,255,.12);background:rgba(38,50,66,.8);
-color:#A9BACD;font-size:13px;font-weight:700}
-.chips button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);
-color:#05231A;border:0}
-#cards{display:flex;flex-direction:column;gap:8px}
-#cards .card{margin:0;padding:11px 14px;border-radius:16px;cursor:pointer}
-#cards .card:hover{transform:none;border-color:rgba(46,230,168,.35)}
-#cards .avatar{width:38px;height:38px;flex:0 0 38px;font-size:16px;border-radius:12px}
-#cards .row{gap:10px}
-#cards .name{font-size:14px}
-#cards .st{padding:3px 10px;font-size:11px}
-#cards .bar{margin:8px 0 0;height:5px}
-#cards .meta,#cards .target,#cards .info{font-size:12px}
-#cards .info{display:block;overflow:visible}
-.rowmain{flex:1;min-width:0}
-.rowmeta{color:#93A4B8;font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rowbal{color:#2EE6A8;font-weight:800;font-size:14px;white-space:nowrap}
-.chev{color:#93A4B8;font-size:15px;flex:0 0 auto;transition:transform .2s}
-.card.open .chev{transform:rotate(90deg)}
-.detail{margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.07);cursor:default}
-#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:10px}
-#cards .cardbtns button{flex:1 1 30%;padding:9px 4px;font-size:12px}
-@media(min-width:900px){#cards .cardbtns button{flex:1 1 18%}}
 </style></head><body><form class="card" method="post" action="/login">
 <div class="logo">P</div>
 <h1>Panel Tugas</h1><p class="sub">Masukkan password dashboard</p>
@@ -302,21 +267,6 @@ font-weight:900;letter-spacing:.4px}
 .wdst.error{color:#FF7A7A;background:rgba(255,90,90,.16)}
 .wdst.skipped{color:#93A4B8;background:rgba(255,255,255,.08)}
 .wdamt{color:#FFD166;font-weight:800;white-space:nowrap}
-#cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
-grid-auto-rows:1fr;align-items:stretch}
-#cards .card{margin:0;padding:13px;border-radius:18px;min-width:0;
-height:100%;display:flex;flex-direction:column}
-#cards .avatar{width:38px;height:38px;flex:0 0 38px;font-size:16px;border-radius:12px}
-#cards .row{gap:8px}
-#cards .name{font-size:13px}
-#cards .st{padding:3px 9px;font-size:11px}
-#cards .bar{margin:9px 0 3px}
-#cards .prog{font-size:12px}
-#cards .meta,#cards .target,#cards .info{font-size:12px}
-#cards .info{display:-webkit-box;-webkit-line-clamp:3;
--webkit-box-orient:vertical;overflow:hidden;line-height:1.35}
-#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:auto;padding-top:10px}
-#cards .cardbtns button{flex:1 1 45%;padding:8px 4px;font-size:12px}
 @media(max-width:560px){
  .stats{grid-template-columns:repeat(5,1fr);gap:6px}
  .stat{padding:10px 2px;border-radius:14px}.stat b{font-size:18px}
@@ -324,32 +274,69 @@ height:100%;display:flex;flex-direction:column}
  .totalbal{font-size:33px}h1{font-size:23px}
  .controls button{font-size:13px;padding:13px 0}
 }
-@media(min-width:900px){
-#cards{grid-template-columns:repeat(3,1fr);gap:13px}
-#cards .cardbtns button{flex:1 1 22%}
-}</style></head><body><div class="wrap">
+@media(min-width:900px){#cards{grid-template-columns:1fr}}
+/* === UI demo: tab + list ringkas full width === */
+.wrap{max-width:760px}
+.hero{padding:18px}
+.brandsub{color:#93A4B8;font-size:13px;margin-top:2px}
+.saldolabel{color:#93A4B8;font-size:12px;font-weight:800;letter-spacing:1.2px;margin-top:16px}
+.totalbal{font-size:46px;color:#fff;background:none;-webkit-text-fill-color:#fff}
+.stats{margin:16px 0 0;gap:0;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:16px;padding:12px 4px}
+.stat{background:none;border:0;box-shadow:none;padding:0 2px;border-radius:0}
+.stat b{font-size:19px}.stat span{font-size:10px}
+.dotc{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:1px}
+.tabs{display:flex;gap:6px;margin:0 0 14px;background:rgba(18,26,38,.8);border:1px solid rgba(255,255,255,.09);border-radius:18px;padding:6px}
+.tabs button{flex:1;padding:12px 2px;border-radius:13px;cursor:pointer;border:0;background:transparent;color:#A9BACD;font-size:14px;font-weight:800}
+.tabs button.on{background:rgba(46,230,168,.16);color:#2EE6A8;box-shadow:inset 0 0 0 1px rgba(46,230,168,.35)}
+.tabpanel{display:none!important}.tabpanel.on{display:block!important}
+.searchbar{margin:0 0 12px}.searchbar input{border-radius:16px;padding:14px 16px;margin:0}
+.chips{display:flex;gap:8px;flex-wrap:nowrap;overflow-x:auto;margin:0 0 14px;padding-bottom:2px;scrollbar-width:none}
+.chips button{flex:0 0 auto;padding:10px 16px;border-radius:999px;cursor:pointer;border:1px solid rgba(255,255,255,.12);background:rgba(18,26,38,.85);color:#D7E2EE;font-size:14px;font-weight:700}
+.chips button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;border:0}
+#cards{display:flex!important;flex-direction:column;gap:10px;grid-template-columns:none!important}
+#cards .card{width:100%;margin:0;padding:14px 16px;border-radius:18px;cursor:pointer;height:auto}
+#cards .card:hover{transform:none}
+#cards .avatar{width:48px;height:48px;flex:0 0 48px;font-size:20px;border-radius:50%}
+#cards .row{gap:12px}
+.rowmain{flex:1;min-width:0}
+.nameline{display:flex;align-items:center;gap:8px;min-width:0}
+#cards .name{font-size:15px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal;flex:0 1 auto}
+.rowmeta{color:#93A4B8;font-size:12px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rowright{text-align:right;flex:0 0 auto}
+.rowq{color:#93A4B8;font-size:13px;font-weight:700;margin-right:10px}
+.rowbal{color:#2EE6A8;font-weight:900;font-size:16px;white-space:nowrap}
+.chev{color:#93A4B8;font-size:16px;flex:0 0 auto;transition:transform .2s}
+.card.open .chev{transform:rotate(90deg)}
+#cards .bar{margin:10px 0 0;height:5px}
+.detail{margin-top:12px;cursor:default}
+#cards .cardbtns{display:flex;flex-wrap:nowrap;gap:8px;margin-top:12px;padding-top:0}
+#cards .cardbtns button{flex:1 1 0;padding:11px 2px;font-size:13px;border-radius:13px;white-space:nowrap}
+.card.stopcard{border-color:rgba(229,72,77,.6);background:linear-gradient(180deg,rgba(229,72,77,.10),rgba(18,26,38,.68))}
+.controls{position:fixed;left:50%;transform:translateX(-50%);bottom:12px;width:min(760px,calc(100vw - 20px));z-index:80;margin:0;background:rgba(10,17,28,.92);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.1);border-radius:20px;padding:10px;box-shadow:0 18px 44px rgba(0,0,0,.55)}
+body{padding-bottom:110px}
+@media(max-width:560px){.tabs button{font-size:12.5px;padding:11px 1px}#cards .name{font-size:13.5px}.rowq{display:none}.totalbal{font-size:38px}}
+</style></head><body><div class="wrap">
 <div class="stickyhead"><div class="hero">
 <div class="head"><div class="brand"><div class="logo">P</div>
-<div><h1>Panel Tugas</h1><div class="clock" id="clock">…</div></div></div>
+<div><h1>Panel Tugas</h1><div class="brandsub">Kelola &amp; pantau semua akun</div><div class="clock" id="clock">…</div></div></div>
 <span class="pill" id="aktif">…</span></div>
-<div class="totalrow"><div class="totalbal" id="totalbal">$0.0000</div>
-<div class="totallabel">total balance<br>semua akun</div></div>
-<p class="sub" id="sub">memuat…</p></div>
+<div class="saldolabel">TOTAL SALDO</div><div class="totalrow" style="margin-top:4px"><div class="totalbal" id="totalbal">$0.0000</div></div>
+<p class="sub" id="sub">memuat…</p>
 <div class="stats">
-<div class="stat mint"><b id="st_aktif">0</b><span>AKUN AKTIF</span></div>
-<div class="stat amber"><b id="st_jeda">0</b><span>JEDA</span></div>
-<div class="stat red"><b id="st_stop">0</b><span>STOP</span></div>
-<div class="stat blue"><b id="st_macet">0</b><span>MACET</span></div>
-<div class="stat gold"><b id="st_wd">0</b><span>SIAP WD</span></div>
-</div>
+<div class="stat mint"><b><i class="dotc" style="background:#2EE6A8"></i> id="st_aktif">0</b><span>AKTIF</span></div>
+<div class="stat amber"><b><i class="dotc" style="background:#FFC24B"></i> id="st_jeda">0</b><span>JEDA</span></div>
+<div class="stat red"><b><i class="dotc" style="background:#FF7A7A"></i> id="st_stop">0</b><span>STOP</span></div>
+<div class="stat blue"><b><i class="dotc" style="background:#5EB1F2"></i> id="st_macet">0</b><span>MACET</span></div>
+<div class="stat gold"><b><i class="dotc" style="background:#37C8E6"></i> id="st_wd">0</b><span>SIAP WD</span></div>
+</div></div>
 <div class="controls">
 <button class="jalan" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
 <button class="cek" onclick="control('cek')">CEK</button>
 <button class="stop" onclick="control('stop')">■ STOP SEMUA</button>
 </div>
 <div id="msg"></div></div>
-<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">Akun</button><button data-tab="logwd" onclick="showTab('logwd',this)">Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">Setting</button></div>
-<div class="tabpanel on" id="tab-akun"><div class="searchbar"><input id="akun_search" placeholder="Cari akun..." autocomplete="off" oninput="akunSearch(this.value)"></div><div class="chips" id="akun_chips"><button class="on" onclick="akunFilter('semua',this)">Semua</button><button onclick="akunFilter('jeda',this)">Jeda</button><button onclick="akunFilter('stop',this)">STOP</button><button onclick="akunFilter('macet',this)">Macet</button><button onclick="akunFilter('siapwd',this)">Siap WD</button><button onclick="akunFilter('sesimati',this)">Sesi Mati</button></div><div id="cards"></div></div>
+<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">👤 Akun</button><button data-tab="logwd" onclick="showTab('logwd',this)">💸 Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">🔔 Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">⚙️ Setting</button></div>
+<div class="tabpanel on" id="tab-akun"><div class="searchbar"><input id="akun_search" placeholder="Cari akun..." autocomplete="off" oninput="akunSearch(this.value)"></div><div class="chips" id="akun_chips"><button class="on" onclick="akunFilter('semua',this)">Semua</button><button onclick="akunFilter('jeda',this)"><i class="dotc" style="background:#FFC24B"></i>Jeda</button><button onclick="akunFilter('stop',this)"><i class="dotc" style="background:#FF7A7A"></i>STOP</button><button onclick="akunFilter('macet',this)"><i class="dotc" style="background:#B18CFF"></i>Macet</button><button onclick="akunFilter('siapwd',this)"><i class="dotc" style="background:#37C8E6"></i>Siap WD</button><button onclick="akunFilter('sesimati',this)">Sesi Mati</button></div><div id="cards"></div></div>
 <div class="tabpanel" id="tab-setting">
 <div class="settings"><h2>Tambah Akun</h2>
 <div class="grid">
@@ -543,12 +530,13 @@ function renderAccounts(d){
    const sesiMati=sesiMatiAkun(a);
    const open=expandedAkun.has(a.nama);
    const nm=esc(a.nama);
-   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
+   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${["STOP","ERROR"].includes(a.status)?" stopcard":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
     <div class="row"><div class="avatar"
-     style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
-     </div><div class="rowmain"><div class="name">${nm}</div>
-     <div class="rowmeta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari}${jeda}</div></div>
-     <span class="st ${esc(a.status)}">${esc(a.status)}</span>
+     style="background:linear-gradient(135deg,${color(a.nama)},#37C8E6)">${esc(a.nama[0].toUpperCase())}
+     </div><div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
+     <span class="st ${esc(a.status)}">● ${esc(a.status)}</span></div>
+     <div class="rowmeta">A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari}${jeda}</div></div>
+     <span class="rowq">Q${a.q}</span>
      <span class="rowbal">${bal}</span><span class="chev">›</span></div>
     <div class="bar"><i style="width:${pct}%"></i></div>
     ${open?`<div class="detail" onclick="event.stopPropagation()">
@@ -563,9 +551,9 @@ function renderAccounts(d){
       :["STOP","ERROR","SELESAI"].includes(a.status)
        ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI</button>`
        :`<button class="offbtn" onclick="akunControl('${nm}','stop')">■ STOP AKUN</button>`}
-     <button onclick="akunControl('${nm}','ganti-ip')">GANTI IP</button>
-     <button onclick="pasangCookie('${nm}')">Pasang/Ganti Cookie</button>
-     <button class="del" onclick="hapusAkun('${nm}')">Hapus Akun</button>
+     <button onclick="akunControl('${nm}','ganti-ip')">🌐 GANTI IP</button>
+     <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
+     <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
     </div></div>`:""}
    </div>`}).join("");
 }
