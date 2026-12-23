@@ -1,7 +1,10 @@
 """Panel Tugas account layer.
 
 Adapted from the Android app (panel_py.py). Password/TOTP are used
-in-memory only, never stored or logged. No proxy: direct VPS IP.
+in-memory only, never stored or logged.
+
+Optional per-account sticky residential proxy (set_proxy) for IG
+traffic when configured in dashboard Setting; pr.social stays direct.
 
 Settings per instagrapi docs (Best Practices / Interactions) and the
 proven Termux fix.py: delay_range [3, 8], locale id_ID, country ID,
@@ -100,7 +103,8 @@ def _apply_device(cl, device):
         cl.set_user_agent()
 
 
-def _client_from(settings_json, device_json, session_json):
+def _client_from(settings_json, device_json, session_json,
+                 proxy=None):
     """Client from saved pySettings; if empty but a sessionid exists
     (old Java-login / imported account), synthesize a settings dict
     from the stored session fields + per-account device profile."""
@@ -140,12 +144,15 @@ def _client_from(settings_json, device_json, session_json):
     else:
         _apply_device(cl, device)
     _setup(cl)
+    if proxy:
+        cl.set_proxy(proxy)
     _install_password_key_fix(cl)
     return cl
 
 
 def _extract(cl, status, info=""):
     settings = cl.get_settings()
+    settings.pop("proxy", None)
     auth = settings.get("authorization_data") or {}
     cookies = settings.get("cookies") or {}
     if not isinstance(cookies, dict):
@@ -173,6 +180,16 @@ def _scrub(msg, secrets, limit=400):
         if s:
             msg = msg.replace(s, "***")
     return msg[:limit]
+
+
+def _proxy_secrets(proxy):
+    """Password (raw + url-quoted) from a proxy URL, for scrubbing
+    error messages/tracebacks so credentials never reach logs."""
+    if not proxy:
+        return []
+    from urllib.parse import unquote, urlparse
+    pw = urlparse(proxy).password or ""
+    return [pw, unquote(pw)] if pw else []
 
 
 # --- 2FA method handling (v3.0.1) -------------------------------------
@@ -372,12 +389,13 @@ def _install_2fa_wrappers(cl, totp_secret, state):
     cl._login_with_bloks_two_factor = two_factor
 
 
-def login(user, password, totp, settings_json, device_json):
+def login(user, password, totp, settings_json, device_json,
+          proxy=None):
     try:
         from instagrapi.exceptions import LoginRequired
 
         device = json.loads(device_json) if device_json else {}
-        cl = _client_from(settings_json, device_json, "")
+        cl = _client_from(settings_json, device_json, "", proxy)
         if cl.user_id:
             try:
                 cl.account_info()
@@ -390,6 +408,8 @@ def login(user, password, totp, settings_json, device_json):
                     cl.set_device(device["device_settings"])
                     cl.set_user_agent()
                 _setup(cl)
+                if proxy:
+                    cl.set_proxy(proxy)
                 _install_password_key_fix(cl)
         code = cl.totp_generate_code(totp.replace(" ", "")) if totp else ""
         state = {}
@@ -410,17 +430,22 @@ def login(user, password, totp, settings_json, device_json):
         return _extract(cl, "OK")
     except Exception as e:  # noqa: BLE001
         # Full traceback to server log/journal only, secrets scrubbed.
-        tb = _scrub(traceback.format_exc(), [password, totp], limit=6000)
+        tb = _scrub(traceback.format_exc(),
+                    [password, totp] + _proxy_secrets(proxy),
+                    limit=6000)
         print(f"[login {user}] GAGAL\n{tb}", file=sys.stderr, flush=True)
-        msg = _scrub(f"{type(e).__name__}: {e}", [password, totp])
+        msg = _scrub(f"{type(e).__name__}: {e}",
+                     [password, totp] + _proxy_secrets(proxy))
         return json.dumps({"ok": False, "error": msg})
 
 
-def check_session(settings_json, device_json, session_json):
+def check_session(settings_json, device_json, session_json,
+                  proxy=None):
     """Return ok/status aktif|mati. Network errors are 'macet', not
     proof the session died."""
     try:
-        cl = _client_from(settings_json, device_json, session_json)
+        cl = _client_from(settings_json, device_json, session_json,
+                          proxy)
         if not cl.user_id:
             return json.dumps({"ok": True, "status": "mati",
                                "info": "tidak ada sessionid"})
@@ -432,7 +457,8 @@ def check_session(settings_json, device_json, session_json):
             return json.dumps({"ok": True, "status": "mati",
                                "info": name})
         return json.dumps({"ok": False, "status": "macet",
-                           "info": _scrub(f"{name}: {e}", [])})
+                           "info": _scrub(f"{name}: {e}",
+                                          _proxy_secrets(proxy))})
 
 
 def _media_pk(cl, target):
@@ -447,11 +473,13 @@ def _media_pk(cl, target):
     raise ValueError("target like tidak dikenal")
 
 
-def action(act, target, settings_json, device_json, session_json):
+def action(act, target, settings_json, device_json, session_json,
+           proxy=None):
     """follow|like. kind: ok | stop (freeze account) | macet."""
     cl = None
     try:
-        cl = _client_from(settings_json, device_json, session_json)
+        cl = _client_from(settings_json, device_json, session_json,
+                          proxy)
         if act == "like":
             pk = _media_pk(cl, target)
             cl.media_like(pk)
@@ -464,7 +492,7 @@ def action(act, target, settings_json, device_json, session_json):
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
         kind = "stop" if name in STOP_EXCEPTIONS else "macet"
-        info = _scrub(f"{name}: {e}", [])
+        info = _scrub(f"{name}: {e}", _proxy_secrets(proxy))
         # Persist any refreshed session even on failure when possible.
         if cl is not None:
             try:
@@ -537,7 +565,7 @@ def new_device():
     }
 
 
-def login_account(user, password, totp, account):
+def login_account(user, password, totp, account, proxy=None):
     """Returns dict: ok, error | settings(dict), sessionid, ds_user_id."""
     # Accounts created before device profiles existed: keep their
     # uuids, fill in a hardware profile so login matches Android.
@@ -547,13 +575,14 @@ def login_account(user, password, totp, account):
         account["device"] = dev
     out = json.loads(login(user, password, totp,
                            json.dumps(account.get("settings") or {}),
-                           json.dumps(account.get("device") or {})))
+                           json.dumps(account.get("device") or {}),
+                           proxy))
     if out.get("ok") and out.get("settings"):
         out["settings"] = json.loads(out["settings"])
     return out
 
 
-def check_account(account):
+def check_account(account, proxy=None):
     """status: aktif | mati | macet."""
     sess = {"sessionid": account.get("sessionid", ""),
             "ds_user_id": account.get("ds_user_id", ""),
@@ -562,13 +591,14 @@ def check_account(account):
             "auth_token": account.get("auth_token", "")}
     out = json.loads(check_session(
         json.dumps(account.get("settings") or {}),
-        json.dumps(account.get("device") or {}), json.dumps(sess)))
+        json.dumps(account.get("device") or {}), json.dumps(sess),
+        proxy))
     if out.get("settings"):
         out["settings"] = json.loads(out["settings"])
     return out
 
 
-def do_action(act, target, account):
+def do_action(act, target, account, proxy=None):
     """kind in status: ok | stop | macet."""
     sess = {"sessionid": account.get("sessionid", ""),
             "ds_user_id": account.get("ds_user_id", ""),
@@ -578,7 +608,7 @@ def do_action(act, target, account):
     out = json.loads(action(act, target,
                             json.dumps(account.get("settings") or {}),
                             json.dumps(account.get("device") or {}),
-                            json.dumps(sess)))
+                            json.dumps(sess), proxy))
     if out.get("settings"):
         out["settings"] = json.loads(out["settings"])
     return out

@@ -145,7 +145,21 @@ Telegram diisi).
    memasukkan file backup dari aplikasi HP / VPS lain.
 7. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,
    macet, laporan tiap jam.
-8. Kalau halaman tidak kebuka padahal log bilang jalan: buka port
+8. **Proxy Instagram (residential)** di bagian Setting: IP VPS
+   (datacenter) sering kena rate-limit Instagram (error 429
+   `ClientThrottledError`), beda dengan IP HP. Isi host, port,
+   username, password proxy residential (mis. DataImpulse:
+   host `gw.dataimpulse.com`, port `823`, username pakai akhiran
+   negara seperti `__cr.id`), centang **Proxy NYALA**, tekan
+   **SIMPAN SETTING**, lalu **TES PROXY** buat memastikan IP
+   keluarnya bukan IP VPS. Tiap akun otomatis dapat IP sticky
+   sendiri yang tetap ±60 menit. Hanya trafik Instagram yang
+   lewat proxy; layanan tugas tetap langsung. Berlaku mulai akun
+   dijalankan berikutnya — akun yang sedang jalan perlu di-stop
+   lalu dijalankan lagi. Password proxy hanya disimpan di server,
+   tidak ditampilkan lagi, dan tidak ikut file export; kosongkan
+   kolomnya kalau tidak mau mengganti yang sudah tersimpan.
+9. Kalau halaman tidak kebuka padahal log bilang jalan: buka port
    TCP `18081` di firewall Tencent Cloud (inbound dari `0.0.0.0/0`).
 
 Muse bisa bantu memantau dashboard ini: kasih tahu Muse alamatnya

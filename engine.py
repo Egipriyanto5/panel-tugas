@@ -8,12 +8,14 @@ Mirrors the Android app Engine.java:
 - macet retry after 60s, STOP exceptions freeze the account + notify
 - balance/A/R refresh hourly, /cek forces it
 """
+import hashlib
 import json
 import os
 import random
 import re
 import threading
 import time
+from urllib.parse import quote
 
 import requests
 
@@ -30,7 +32,71 @@ DEFAULT_SETTINGS = {
     "jeda_menit": 6,
     "laporan_jam": 1,      # hourly summary; 0 = off
     "was_running": False,
+    # Residential proxy for IG traffic only (VPS datacenter IP gets
+    # 429-throttled by Instagram; pr.social API stays direct).
+    # Password lives server-side in the store only: never in
+    # /api/status, logs, events, or the export file.
+    "proxy_on": False,
+    "proxy_host": "",
+    "proxy_port": 823,
+    "proxy_user": "",
+    "proxy_pass": "",
 }
+
+
+# ---------- proxy (pure helpers, unit-tested) ----------
+# Same DataImpulse sticky scheme as the Android app (Proxy.java):
+# per-account sessid = first 5 bytes of SHA-256(lowercase name) hex,
+# ";sessid.<id>;sessttl.60" after a __cr. country suffix, else
+# "__sessid.<id>;sessttl.60". Same account -> same exit IP ~60 min.
+def _clean_field(s):
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def sessid_for(nama):
+    d = hashlib.sha256((nama or "").lower().encode()).digest()
+    return d[:5].hex()
+
+
+def sticky_user(base_user, nama):
+    u = _clean_field(base_user)
+    # Drop any sessid/sessttl the user pasted so we never stack two.
+    u = re.sub(r"__sess(id|ttl)\.[^;_]*", "", u)
+    u = re.sub(r";sess(id|ttl)\.[^;_]*", "", u)
+    sid = sessid_for(nama) if nama else "tes"
+    if "__cr." in u:
+        return f"{u};sessid.{sid};sessttl.60"
+    return f"{u}__sessid.{sid};sessttl.60"
+
+
+def proxy_url(settings, nama=None):
+    """Sticky proxy URL for one account, or None when off/incomplete.
+    nama=None -> sessid 'tes' (exit-IP test, never collides)."""
+    if not settings.get("proxy_on"):
+        return None
+    host = _clean_field(settings.get("proxy_host"))
+    user = _clean_field(settings.get("proxy_user"))
+    pw = str(settings.get("proxy_pass") or "").strip()
+    try:
+        port = int(settings.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not user or not pw or not (0 < port < 65536):
+        return None
+    return (f"http://{quote(sticky_user(user, nama), safe=';._-')}"
+            f":{quote(pw, safe='')}@{host}:{port}")
+
+
+def proxy_public(settings):
+    """Proxy settings safe to show in dashboard/status: no password,
+    only whether one is saved."""
+    return {
+        "proxy_on": bool(settings.get("proxy_on")),
+        "proxy_host": settings.get("proxy_host") or "",
+        "proxy_port": settings.get("proxy_port") or 823,
+        "proxy_user": settings.get("proxy_user") or "",
+        "proxy_pass_set": bool(settings.get("proxy_pass")),
+    }
 
 
 # ---------- pure helpers (unit-tested) ----------
@@ -276,10 +342,13 @@ class Store:
 
     def export_json(self):
         with self.lock:
+            # Proxy password never leaves the server, even in backup.
+            settings = {k: v for k, v in self.settings.items()
+                        if k != "proxy_pass"}
             return json.dumps({
                 "app": "Panel Tugas", "backupVersion": 1,
                 "exportedAt": int(time.time() * 1000),
-                "settings": self.settings,
+                "settings": settings,
                 "accounts": [{k: v for k, v in a.items()
                               if not k.startswith("_")}
                              for a in self.accounts],
@@ -311,6 +380,10 @@ class Store:
                     root.get("settings"), dict):
                 for k in DEFAULT_SETTINGS:
                     if k in root["settings"]:
+                        # Export strips proxy_pass; an empty/missing
+                        # one on import keeps the saved password.
+                        if k == "proxy_pass" and not root["settings"][k]:
+                            continue
                         self.settings[k] = root["settings"][k]
             self.save()
         return baru, ganti
@@ -374,7 +447,13 @@ class Engine:
         self.sem = threading.Semaphore(store.settings["paralel"])
         self.rnd = random.Random()
 
-    # pr.social HTTP
+    def proxy_url_for(self, a):
+        """Sticky residential proxy for this account's IG traffic,
+        read fresh at each execution so a setting change applies on
+        the next task/account start. pr.social stays direct."""
+        return proxy_url(self.store.settings, a["nama"])
+
+    # pr.social HTTP (always direct, never via proxy)
     def _headers(self, a, html=False):
         return {
             "accept": "text/html" if html else "*/*",
@@ -603,7 +682,8 @@ class Engine:
                 a["claimed"].append(tid)
                 self.store.save()
             with self._exec_lock(a["nama"]):
-                fr = ig.do_action(tugas["action"], target, a)
+                fr = ig.do_action(tugas["action"], target, a,
+                                  proxy=self.proxy_url_for(a))
             if fr.get("settings"):
                 a["settings"] = fr["settings"]
                 a["sessionid"] = fr.get("sessionid") or a["sessionid"]
@@ -667,7 +747,7 @@ class Engine:
                           jeda_sampai=0)
                 return
             rt.update(status="login", jeda_sampai=0)
-            sesi = ig.check_account(a)
+            sesi = ig.check_account(a, proxy=self.proxy_url_for(a))
             if sesi.get("settings"):
                 a["settings"] = sesi["settings"]
             if sesi.get("status") == "macet":

@@ -117,8 +117,9 @@ def do_login(chat_id, data):
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
                     "jeda_sampai": 0, "macet_count": 0}
         store.accounts.append(a)
-    out = ig.login_account(data["username"], data["password"],
-                           data["totp"], a)
+    out = ig.login_account(
+        data["username"], data["password"], data["totp"], a,
+        proxy=eng.proxy_url(store.settings, data["username"]))
     data["password"] = data["totp"] = ""
     if not out.get("ok"):
         send(chat_id, "Login GAGAL: " + str(out.get("error"))[:300]

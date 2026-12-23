@@ -216,7 +216,7 @@ with tempfile.TemporaryDirectory() as td:
     st.settings.update(paralel=5, jeda_menit=6)
     e = eng.Engine(st, lambda t: None)
     e.show_profile = lambda a, force=False: None
-    eng.ig.check_account = lambda a: {"status": "aktif"}
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
     eksekusi, tidur = [], []
     asli_sleep = e._sleep
 
@@ -235,7 +235,7 @@ with tempfile.TemporaryDirectory() as td:
         return {}
     e._post = fake_post
 
-    def fake_action(act, target, a):
+    def fake_action(act, target, a, proxy=None):
         eksekusi.append(target)
         if len(eksekusi) >= 2:
             a["enabled"] = False   # berhenti setelah tugas ke-2
@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory() as td:
         return {"code": "queued"}
     e._post = post2
 
-    def action2(act, target, a):
+    def action2(act, target, a, proxy=None):
         follows.append(target)
         coba[0] += 1
         if coba[0] == 1:
@@ -310,6 +310,55 @@ with tempfile.TemporaryDirectory() as td:
     cek("claim satu: retry tugas sama, @dua tidak pernah di-claim",
         follows == ["@satu", "@satu"] and acc["queue"] == [77]
         and all("/77/" in p for p in starts))
+
+
+# proxy sticky per akun (format DataImpulse sama kayak app Android)
+cek("sessid stabil per akun",
+    eng.sessid_for("GraceFatimaNoor756")
+    == eng.sessid_for("gracefatimanoor756")
+    and len(eng.sessid_for("x")) == 10
+    and eng.sessid_for("akun1") != eng.sessid_for("akun2"))
+cek("sticky tanpa cr",
+    eng.sticky_user("user123", "akun1")
+    == f"user123__sessid.{eng.sessid_for('akun1')};sessttl.60")
+cek("sticky dengan cr",
+    eng.sticky_user("user123__cr.id", "akun1")
+    == f"user123__cr.id;sessid.{eng.sessid_for('akun1')};sessttl.60")
+cek("sticky tidak numpuk sessid lama",
+    eng.sticky_user("user123__cr.id;sessid.lama;sessttl.60", "akun1")
+    .count("sessid.") == 1)
+pset = dict(eng.DEFAULT_SETTINGS, proxy_on=True,
+            proxy_host="gw.dataimpulse.com", proxy_port=823,
+            proxy_user="user123__cr.id", proxy_pass="rahasia-dummy")
+u1 = eng.proxy_url(pset, "akun1")
+u2 = eng.proxy_url(pset, "akun2")
+cek("proxy_url sticky beda per akun",
+    u1.startswith("http://user123__cr.id;sessid.")
+    and ";sessttl.60:rahasia-dummy@gw.dataimpulse.com:823" in u1
+    and u1 != u2)
+cek("proxy_url tes sessid tes",
+    ";sessid.tes;sessttl.60" in eng.proxy_url(pset))
+cek("proxy mati/kurang = None",
+    eng.proxy_url(dict(pset, proxy_on=False), "a") is None
+    and eng.proxy_url(dict(pset, proxy_pass=""), "a") is None
+    and eng.proxy_url(dict(pset, proxy_host=""), "a") is None
+    and eng.proxy_url(dict(pset, proxy_port=0), "a") is None)
+cek("proxy_public tanpa password",
+    "rahasia-dummy" not in json.dumps(eng.proxy_public(pset))
+    and eng.proxy_public(pset)["proxy_pass_set"] is True)
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    st.settings.update(pset)
+    st.save()
+    cek("export tidak bawa password proxy",
+        "rahasia-dummy" not in st.export_json())
+    st.import_json(st.export_json())
+    cek("import tanpa password: yang tersimpan tetap",
+        st.settings["proxy_pass"] == "rahasia-dummy"
+        and st.settings["proxy_on"] is True)
+    e = eng.Engine(st, lambda t: None)
+    cek("engine proxy_url_for per akun",
+        e.proxy_url_for({"nama": "akun1"}) == u1)
 
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")

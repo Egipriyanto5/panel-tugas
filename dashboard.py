@@ -73,7 +73,8 @@ def status_dict(engine):
         "total_balance": round(total, 4),
         "settings": {"paralel": s["paralel"], "max_jam": s["max_jam"],
                      "max_hari": s["max_hari"],
-                     "jeda_menit": s["jeda_menit"]},
+                     "jeda_menit": s["jeda_menit"],
+                     **eng.proxy_public(s)},
         "accounts": accounts,
         "telegram_on": TELEGRAM_ON,
         "events": [{"time": int(t), "text": x}
@@ -243,8 +244,34 @@ accept=".json,application/json"></label>
 </label>
 <label>Jeda antar tugas (menit)<input id="s_jeda_menit" type="number"
 min="1"></label>
-</div><button class="save" onclick="saveSettings()">SIMPAN SETTING
-</button></div>
+</div>
+<h2 style="margin-top:18px">Proxy Instagram (residential)</h2>
+<p class="sub" style="margin:0 0 10px">IP VPS sering kena
+rate-limit Instagram (429). Proxy sticky per akun: tiap akun dapat
+IP sendiri yang tetap ±60 menit. Hanya trafik Instagram yang lewat
+proxy, layanan tugas tetap langsung. Berlaku mulai akun dijalankan
+berikutnya (stop lalu jalankan lagi akun yang sedang jalan).</p>
+<label style="display:flex;align-items:center;gap:10px">
+<input id="s_proxy_on" type="checkbox" style="width:auto">
+Proxy NYALA</label>
+<div class="grid" style="margin-top:10px">
+<label>Host proxy<input id="s_proxy_host"
+placeholder="gw.dataimpulse.com" autocomplete="off"></label>
+<label>Port proxy<input id="s_proxy_port" type="number" min="1"
+max="65535"></label>
+<label>Username proxy<input id="s_proxy_user" autocomplete="off"
+placeholder="username__cr.id"></label>
+<label>Password proxy<input id="s_proxy_pass" type="password"
+autocomplete="new-password"
+placeholder="isi password proxy"></label>
+</div>
+<p class="warn" id="proxy_pass_note">Password proxy hanya disimpan
+di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak
+mau mengganti yang sudah tersimpan.</p>
+<button class="save" onclick="saveSettings()">SIMPAN SETTING
+</button>
+<button class="save" id="proxy_test_btn" onclick="tesProxy()"
+style="margin-top:10px">TES PROXY (cek IP keluar)</button></div>
 </div><script>
 const CSRF="__CSRF__";
 const COLORS=["#4f7ddf","#2ea86b","#c94f7c","#7c5cd6","#d98a2b",
@@ -265,8 +292,14 @@ async function refresh(){
   document.getElementById("sub").textContent=
    "Total balance $"+d.total_balance.toFixed(4)+" • follow + like";
   if(!settingsLoaded){settingsLoaded=true;
-   for(const k of["paralel","max_jam","max_hari","jeda_menit"])
-    document.getElementById("s_"+k).value=d.settings[k];}
+   for(const k of["paralel","max_jam","max_hari","jeda_menit",
+    "proxy_host","proxy_port","proxy_user"])
+    document.getElementById("s_"+k).value=d.settings[k]??"";
+   document.getElementById("s_proxy_on").checked=
+    !!d.settings.proxy_on;
+   if(d.settings.proxy_pass_set)
+    document.getElementById("s_proxy_pass").placeholder=
+     "•••••• tersimpan (kosongkan = tidak diganti)";}
   const box=document.getElementById("cards");
   if(!d.accounts.length){box.innerHTML=
    '<div class="empty">Belum ada akun. Isi form Tambah Akun di bawah.</div>';
@@ -320,9 +353,21 @@ function akunControl(nama,action){
 }
 function saveSettings(){
  const body={};
- for(const k of["paralel","max_jam","max_hari","jeda_menit"])
+ for(const k of["paralel","max_jam","max_hari","jeda_menit",
+  "proxy_port"])
   body[k]=parseInt(document.getElementById("s_"+k).value,10);
+ body.proxy_on=document.getElementById("s_proxy_on").checked;
+ body.proxy_host=document.getElementById("s_proxy_host").value.trim();
+ body.proxy_user=document.getElementById("s_proxy_user").value.trim();
+ body.proxy_pass=document.getElementById("s_proxy_pass").value;
+ document.getElementById("s_proxy_pass").value="";
  post("/api/settings",body);
+}
+async function tesProxy(){
+ const btn=document.getElementById("proxy_test_btn");
+ btn.disabled=true;btn.textContent="TES PROXY... tunggu";
+ await post("/api/proxy-test",{});
+ btn.disabled=false;btn.textContent="TES PROXY (cek IP keluar)";
 }
 async function tambahAkun(){
  const btn=document.getElementById("t_btn");
@@ -523,10 +568,33 @@ def make_handler(engine, password):
                     v = body.get(k)
                     if isinstance(v, int) and lo <= v <= hi:
                         store.settings[k] = v
+                if isinstance(body.get("proxy_on"), bool):
+                    store.settings["proxy_on"] = body["proxy_on"]
+                for k in ("proxy_host", "proxy_user"):
+                    if isinstance(body.get(k), str):
+                        store.settings[k] = eng._clean_field(body[k])
+                v = body.get("proxy_port")
+                if isinstance(v, int) and 0 < v < 65536:
+                    store.settings["proxy_port"] = v
+                # Empty password = keep the saved one.
+                if isinstance(body.get("proxy_pass"), str) \
+                        and body["proxy_pass"].strip():
+                    store.settings["proxy_pass"] = \
+                        body["proxy_pass"].strip()
                 store.save()
-                self._json(200, {"message":
-                                 "Setting disimpan. Paralel berlaku "
-                                 "penuh saat JALANKAN berikutnya."})
+                msg = ("Setting disimpan. Berlaku mulai akun "
+                       "dijalankan berikutnya.")
+                if store.settings.get("proxy_on") and not \
+                        eng.proxy_url(store.settings):
+                    msg += (" PERHATIAN: proxy NYALA tapi belum "
+                            "lengkap (host/port/username/password), "
+                            "jadi belum dipakai.")
+                elif store.settings.get("proxy_on"):
+                    msg += " Proxy NYALA (sticky per akun)."
+                record_event(msg)
+                self._json(200, {"message": msg})
+            elif path == "/api/proxy-test":
+                self._json(200, {"message": tes_proxy(engine)})
             elif path == "/api/tambah":
                 self._json(200, {"message": tambah_akun(engine, body)})
             elif path == "/api/import-sesi":
@@ -573,6 +641,34 @@ def make_handler(engine, password):
     return Handler
 
 
+def tes_proxy(engine):
+    """Exit-IP check through the saved proxy (sessid 'tes').
+    Credentials never logged or returned."""
+    url = eng.proxy_url(engine.store.settings)
+    if not url:
+        return ("Proxy belum lengkap / masih MATI. Isi host, port, "
+                "username, password, centang Proxy NYALA, lalu "
+                "SIMPAN SETTING dulu.")
+    try:
+        import requests
+        r = requests.get("https://api.ipify.org",
+                         proxies={"http": url, "https": url},
+                         timeout=20)
+        if r.status_code != 200:
+            msg = f"Tes proxy GAGAL: HTTP {r.status_code}."
+        else:
+            msg = (f"Tes proxy OK. IP keluar: {r.text.strip()[:45]} "
+                   "(bukan IP VPS = proxy jalan).")
+    except Exception as e:  # noqa: BLE001
+        name = type(e).__name__
+        msg = ("Tes proxy GAGAL: " + (
+            "username/password proxy ditolak (407)."
+            if "407" in str(e) else
+            f"tidak terhubung ({name}). Cek host/port."))
+    record_event(msg)
+    return msg
+
+
 def tambah_akun(engine, body):
     """Same login+pair flow as Telegram /tambah. Password/TOTP are
     used in memory only, never stored or logged."""
@@ -589,7 +685,9 @@ def tambah_akun(engine, body):
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
                     "jeda_sampai": 0, "macet_count": 0}
         store.accounts.append(a)
-    out = ig.login_account(username, password, totp, a)
+    out = ig.login_account(
+        username, password, totp, a,
+        proxy=eng.proxy_url(store.settings, username))
     password = totp = ""
     if not out.get("ok"):
         msg = ("Login GAGAL: " + str(out.get("error"))[:300]
