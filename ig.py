@@ -11,7 +11,9 @@ override_app_version stays False) - stable device + IP per account.
 """
 import json
 import re
+import sys
 import time
+import traceback
 
 STOP_EXCEPTIONS = (
     "FeedbackRequired",
@@ -40,6 +42,54 @@ def _new_client():
         return Client()
     except Exception:
         return Client(private_transport="requests")
+
+
+def _install_password_key_fix(cl):
+    """instagrapi 2.x password_publickeys() reads the encryption key
+    from headers of a PUBLIC qe/sync GET; from a VPS IP Instagram
+    often answers without those headers -> int(None) TypeError.
+    instagrapi 3.x moved this to the private launcher/sync call.
+    Mirror that here: private first, public fallback, retry, and a
+    clear error (with HTTP status) instead of int(None)."""
+    def password_publickeys():
+        last_status = None
+        for attempt in range(3):
+            headers = {}
+            try:
+                cl.sync_launcher(True)
+                resp = getattr(cl, "last_response", None)
+                if resp is not None:
+                    last_status = resp.status_code
+                    headers = resp.headers
+            except Exception as e:  # noqa: BLE001
+                resp = getattr(e, "response", None) or getattr(
+                    cl, "last_response", None)
+                if resp is not None:
+                    last_status = getattr(resp, "status_code", None)
+                    headers = getattr(resp, "headers", {}) or {}
+            key_id = headers.get("ig-set-password-encryption-key-id")
+            key = headers.get("ig-set-password-encryption-pub-key")
+            if not key_id or not key:
+                try:
+                    resp = cl.public.get(
+                        "https://i.instagram.com/api/v1/qe/sync/")
+                    last_status = resp.status_code
+                    key_id = resp.headers.get(
+                        "ig-set-password-encryption-key-id")
+                    key = resp.headers.get(
+                        "ig-set-password-encryption-pub-key")
+                except Exception:  # noqa: BLE001
+                    pass
+            if key_id and key:
+                return int(key_id), key
+            if attempt < 2:
+                time.sleep(3 + attempt * 3)
+        raise RuntimeError(
+            "Instagram tidak memberi kunci enkripsi password "
+            f"(HTTP {last_status}). Biasanya IP VPS kena rate-limit/"
+            "challenge. Tunggu beberapa menit lalu coba lagi, jangan "
+            "login beruntun.")
+    cl.password_publickeys = password_publickeys
 
 
 def _apply_device(cl, device):
@@ -90,6 +140,7 @@ def _client_from(settings_json, device_json, session_json):
     else:
         _apply_device(cl, device)
     _setup(cl)
+    _install_password_key_fix(cl)
     return cl
 
 
@@ -117,11 +168,11 @@ def _extract(cl, status, info=""):
     })
 
 
-def _scrub(msg, secrets):
+def _scrub(msg, secrets, limit=400):
     for s in secrets:
         if s:
             msg = msg.replace(s, "***")
-    return msg[:400]
+    return msg[:limit]
 
 
 # --- 2FA method handling (v3.0.1) -------------------------------------
@@ -339,6 +390,7 @@ def login(user, password, totp, settings_json, device_json):
                     cl.set_device(device["device_settings"])
                     cl.set_user_agent()
                 _setup(cl)
+                _install_password_key_fix(cl)
         code = cl.totp_generate_code(totp.replace(" ", "")) if totp else ""
         state = {}
         _install_2fa_wrappers(cl, totp, state)
@@ -357,6 +409,9 @@ def login(user, password, totp, settings_json, device_json):
             raise
         return _extract(cl, "OK")
     except Exception as e:  # noqa: BLE001
+        # Full traceback to server log/journal only, secrets scrubbed.
+        tb = _scrub(traceback.format_exc(), [password, totp], limit=6000)
+        print(f"[login {user}] GAGAL\n{tb}", file=sys.stderr, flush=True)
         msg = _scrub(f"{type(e).__name__}: {e}", [password, totp])
         return json.dumps({"ok": False, "error": msg})
 
@@ -438,23 +493,58 @@ def ping():
 import uuid as _uuid
 
 
+# Same hardware pool as the Android app (Devices.java): one stable,
+# internally consistent profile per account instead of every account
+# sharing instagrapi's default device.
+_DEVICE_POOL = [
+    ("samsung", "SM-A546E", "a54x", "s5e8835", "420dpi", "1080x2340", 34, "14"),
+    ("samsung", "SM-S918B", "dm3q", "kalama", "560dpi", "1440x3088", 34, "14"),
+    ("samsung", "SM-A356E", "a35x", "s5e8835", "420dpi", "1080x2340", 34, "14"),
+    ("samsung", "SM-A155F", "a15", "mt6789", "420dpi", "1080x2340", 34, "14"),
+    ("Xiaomi", "2312DRA50G", "garnet", "qcom", "440dpi", "1220x2712", 34, "14"),
+    ("Xiaomi", "23090RA98G", "marble", "qcom", "440dpi", "1440x3200", 33, "13"),
+    ("Google/google", "Pixel 7", "panther", "panther", "420dpi", "1080x2400", 34, "14"),
+    ("Google/google", "Pixel 8", "shiba", "shiba", "420dpi", "1080x2400", 35, "15"),
+    ("OPPO", "CPH2607", "OP5A41", "qcom", "480dpi", "1264x2780", 34, "14"),
+    ("vivo", "V2250", "PD2250", "qcom", "480dpi", "1260x2800", 34, "14"),
+    ("realme", "RMX3840", "RMX3840", "qcom", "440dpi", "1080x2412", 34, "14"),
+]
+
+
 def new_device():
-    """Per-account stable device identity (uuids only; instagrapi
-    fills device_settings on first login and the saved settings keep
-    it stable afterwards)."""
-    return {"uuids": {
-        "phone_id": str(_uuid.uuid4()),
-        "uuid": str(_uuid.uuid4()),
-        "client_session_id": str(_uuid.uuid4()),
-        "advertising_id": str(_uuid.uuid4()),
-        "android_device_id": "android-" + _uuid.uuid4().hex[:16],
-        "request_id": str(_uuid.uuid4()),
-        "tray_session_id": str(_uuid.uuid4()),
-    }}
+    """Per-account stable device identity: uuids + full hardware
+    profile (random from pool), like the Android app."""
+    import random
+    mfr, model, device, cpu, dpi, res, aver, arel = random.choice(
+        _DEVICE_POOL)
+    android_id = "android-" + _uuid.uuid4().hex[:16]
+    return {
+        "uuids": {
+            "phone_id": str(_uuid.uuid4()),
+            "uuid": str(_uuid.uuid4()),
+            "client_session_id": str(_uuid.uuid4()),
+            "advertising_id": str(_uuid.uuid4()),
+            "device_id": android_id,
+            "android_device_id": android_id,
+            "request_id": str(_uuid.uuid4()),
+            "tray_session_id": str(_uuid.uuid4()),
+        },
+        "device_settings": {
+            "cpu": cpu, "dpi": dpi, "model": model, "device": device,
+            "resolution": res, "manufacturer": mfr,
+            "android_release": arel, "android_version": aver,
+        },
+    }
 
 
 def login_account(user, password, totp, account):
     """Returns dict: ok, error | settings(dict), sessionid, ds_user_id."""
+    # Accounts created before device profiles existed: keep their
+    # uuids, fill in a hardware profile so login matches Android.
+    dev = account.get("device") or {}
+    if dev and not dev.get("device_settings"):
+        dev["device_settings"] = new_device()["device_settings"]
+        account["device"] = dev
     out = json.loads(login(user, password, totp,
                            json.dumps(account.get("settings") or {}),
                            json.dumps(account.get("device") or {})))

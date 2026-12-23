@@ -58,9 +58,25 @@ if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
   docker compose up -d --build
   echo "==> Log: docker compose logs -f   (di folder $DIR)"
 else
-  echo "==> Docker tidak ada, pakai venv + systemd"
+  if command -v docker >/dev/null; then
+    echo "==> Docker ada tapi plugin compose tidak ada, pakai venv + systemd"
+  else
+    echo "==> Docker tidak ada, pakai venv + systemd"
+  fi
   command -v python3 >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3 python3-venv; }
-  [ -d venv ] || python3 -m venv venv
+  # venv rusak/sisa gagal (pip tidak ada) -> buat ulang. Kalau
+  # ensurepip tidak ada, pasang python3-venv dulu lewat apt.
+  if [ ! -x venv/bin/pip ]; then
+    rm -rf venv
+    if ! python3 -m venv venv 2>/dev/null; then
+      echo "==> Pasang python3-venv dulu"
+      sudo apt-get update -qq
+      sudo apt-get install -y -qq python3-venv || \
+        sudo apt-get install -y -qq "python3.$(python3 -c 'import sys;print(sys.version_info[1])')-venv"
+      rm -rf venv
+      python3 -m venv venv
+    fi
+  fi
   venv/bin/pip install -q --upgrade pip
   venv/bin/pip install -q -r requirements.txt
   # systemd unit menunjuk ke folder ini
