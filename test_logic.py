@@ -284,9 +284,9 @@ with tempfile.TemporaryDirectory() as td:
                                           "wait_sec": 420}
     hasil, executed = e._kerjakan(
         acc, {"row": {"id": 10, "target": "@y"}, "action": "follow"}, "@y")
-    cek("start COOLDOWN ditunggu 420s",
+    cek("start COOLDOWN ditunggu 420+5 buffer",
         (hasil, executed) == ("cooldown", False)
-        and acc["_rt"]["cooldown_wait"] == 420)
+        and acc["_rt"]["cooldown_wait"] == 425)
     # claim satu: tugas ke-claim gagal eksekusi -> retry tugas sama,
     # tidak claim tugas baru
     acc["enabled"] = True
@@ -323,6 +323,77 @@ with tempfile.TemporaryDirectory() as td:
     cek("claim satu: retry tugas sama, @dua tidak pernah di-claim",
         follows == ["@satu", "@satu"] and acc["queue"] == [77]
         and all("/77/" in p for p in starts))
+    # COOLDOWN -> tunggu -> retry tugas SAMA -> queued, Q+1
+    # (bug live 24 Des: Q0 nunggu -> cooldown -> tidak tersubmit)
+    acc["enabled"] = True
+    acc["history"] = []
+    acc["queue"] = []
+    acc["claimed"] = []
+    acc["_rt"]["cooldown_count"] = 0
+    tidur.clear()
+    starts2, follows2 = [], []
+
+    def post3(a, path, body=None):
+        if path.endswith("/start"):
+            starts2.append(path)
+            if len(starts2) <= 2:
+                return {"ok": False, "code": "COOLDOWN",
+                        "wait_sec": 20}
+            return {"ok": True, "submit_after_sec": 0,
+                    "attempts_max": 1}
+        return {"code": "queued", "wait_min": 60}
+    e._post = post3
+
+    def action3(act, target, a, proxy=None):
+        follows2.append(target)
+        a["enabled"] = False
+        return {"status": "ok", "info": "follow OK"}
+    eng.ig.do_action = action3
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 88, "target": "@cool", "reward": 1},
+         "action": "follow"}]
+    e._jalan_isi(acc, e.generation)
+    cek("cooldown 2x -> retry tugas sama -> queued Q+1",
+        starts2 == ["/api/tasks/88/start"] * 3
+        and follows2 == ["@cool"] and acc["queue"] == [88]
+        and len(acc["history"]) == 1)
+    cek("cooldown escalating 35 lalu 70 (tidak reset timer)",
+        35 in tidur and 70 in tidur)
+    # parse bentuk wait lain
+    cek("parse cooldown wait_min/ms/default",
+        eng.parse_cooldown_wait({"wait_min": 2}) == 125
+        and eng.parse_cooldown_wait({"wait": 45000}) == 50
+        and eng.parse_cooldown_wait({}) == 365
+        and eng.parse_cooldown_wait({"wait_sec": 1}) == 35)
+    # throttle claim: penuh beruntun berhenti di 8, jeda 4s antar claim
+    acc["enabled"] = True
+    acc["history"] = []
+    acc["queue"] = []
+    acc["claimed"] = []
+    tidur.clear()
+    starts3 = []
+
+    def post4(a, path, body=None):
+        starts3.append(path)
+        return {"ok": False, "code": "SLOTS_TAKEN"}
+    e._post = post4
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 100 + i, "target": f"@p{i}", "reward": 1},
+         "action": "follow"} for i in range(20)]
+    # berhenti sesudah siklus penuh pertama (sleep 60 terakhir)
+    tidur_asli = e._sleep
+
+    def sleep4(sec, a=None, gen=None):
+        r = tidur_asli(sec, a, gen)
+        if sec == 60:
+            a["enabled"] = False
+        return r
+    e._sleep = sleep4
+    e._jalan_isi(acc, e.generation)
+    e._sleep = tidur_asli
+    cek("claim penuh di-throttle: maks 8 start lalu istirahat",
+        len(starts3) == 8 and tidur.count(4) == 7
+        and acc["queue"] == [])
 
 
 # proxy sticky per akun (format DataImpulse sama kayak app Android)

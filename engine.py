@@ -263,6 +263,45 @@ def _parse_waktu(v):
     return dt.timestamp()
 
 
+def parse_cooldown_wait(r, default=360, now=None):
+    """Seconds to wait from a /start COOLDOWN response, +5s buffer.
+
+    Live 24 Des: Q0 accounts looped nunggu -> cooldown ~30s ->
+    not submitted. The wait field name is unproven, so accept
+    every plausible shape (sec/min/ms/epoch/ISO until). Minimum
+    35s; caller escalates on repeated cooldowns so a too-short
+    parsed wait cannot reset pr.social's timer forever."""
+    now = time.time() if now is None else now
+    r = r or {}
+    for k in ("wait_sec", "cooldown_sec", "retry_after_sec",
+              "seconds", "wait", "cooldown", "retry_after"):
+        try:
+            v = float(r.get(k) or 0)
+        except (TypeError, ValueError):
+            continue
+        if v > 1e12:            # epoch ms
+            v = v / 1000 - now
+        elif v > 1e9:           # epoch sec
+            v = v - now
+        elif v > 10000:         # duration ms
+            v = v / 1000
+        if v > 0:
+            return max(35, int(v) + 5)
+    for k in ("wait_min", "cooldown_min", "retry_after_min"):
+        try:
+            v = float(r.get(k) or 0)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return max(35, int(v * 60) + 5)
+    for k in ("wait_until", "cooldown_until", "retry_at",
+              "until"):
+        ts = _parse_waktu(r.get(k))
+        if ts > now:
+            return max(35, int(ts - now) + 5)
+    return max(35, int(default) + 5)
+
+
 def cabinet_wallet_info(r, now=None):
     """Parse GET /api/cabinet/wallet (proven live shape).
 
@@ -1239,16 +1278,29 @@ class Engine:
                 kode = r.get("code") or ""
                 if kode == "COOLDOWN":
                     # pr.social cooldown between task starts (live
-                    # 23 Des after claiming several tasks fast).
-                    # Wait it out with countdown, do not macet-loop
-                    # hammering /start every 60s.
-                    tunggu = (r.get("wait") or r.get("wait_sec")
-                              or r.get("cooldown") or r.get("cooldown_sec")
-                              or r.get("retry_after")
-                              or (r.get("wait_min") or 0) * 60
-                              or self.store.settings["jeda_menit"] * 60)
-                    a["_rt"]["cooldown_wait"] = max(30, int(tunggu))
-                    a["_rt"]["info"] = "cooldown pr.social, tunggu dulu"
+                    # 23-24 Des after claiming several tasks fast:
+                    # penuh loop -> COOLDOWN ~30s -> retry too
+                    # early resets the timer, Q never moves).
+                    # Wait parsed seconds + buffer, escalating on
+                    # repeats (35/70/140... cap 600); caller keeps
+                    # this task pending and retries THE SAME task.
+                    rt = a["_rt"]
+                    rt["cooldown_count"] = \
+                        rt.get("cooldown_count", 0) + 1
+                    dasar = parse_cooldown_wait(
+                        r, self.store.settings["jeda_menit"] * 60)
+                    tunggu = min(600, max(
+                        dasar,
+                        35 * 2 ** (rt["cooldown_count"] - 1)))
+                    rt["cooldown_wait"] = tunggu
+                    rt["info"] = ("cooldown pr.social, tunggu "
+                                  f"{tunggu}s lalu retry tugas sama")
+                    self.notify(
+                        f"[{a['nama']}] COOLDOWN tugas {tid}: "
+                        f"tunggu {tunggu}s "
+                        f"(ke-{rt['cooldown_count']}), "
+                        f"retry tugas sama, keys="
+                        f"{sorted(r.keys())}")
                     return "cooldown", False
                 if kode == "TASK_IN_PROGRESS" \
                         and tid in a.setdefault("claimed", []):
@@ -1259,6 +1311,7 @@ class Engine:
                     a["_rt"]["info"] = "start: " + (
                         kode or json.dumps(r)[:200])
                     return "macet", False
+            a["_rt"]["cooldown_count"] = 0
             if tid not in a.setdefault("claimed", []):
                 a["claimed"].append(tid)
                 self.store.save()
@@ -1437,6 +1490,7 @@ class Engine:
                         break
                     continue
                 progres = False
+                penuh_count = 0
                 for tugas in tasks:
                     if self._berhenti(a, gen):
                         break
@@ -1462,10 +1516,27 @@ class Engine:
                         rt["status"] = "penuh"
                         pending = None
                         rotasi = 0
+                        penuh_count += 1
                         with self.lock:
                             self.penuh_cache.setdefault(
                                 a["nama"], {})[row.get("id")] = \
                                 time.time() + 600
+                        # Throttle claim attempts: rapid /start
+                        # calls through full tasks trigger the
+                        # per-account COOLDOWN (live 24 Des Q0
+                        # loop). Pause between claims, and after
+                        # 8 full in a row rest a minute instead
+                        # of hammering the whole list.
+                        if penuh_count >= 8:
+                            rt.update(status="nunggu",
+                                      info="banyak tugas penuh, "
+                                           "istirahat claim 60s",
+                                      jeda_sampai=time.time() + 60)
+                            progres = True
+                            self._sleep(60, a, gen)
+                            break
+                        if not self._sleep(4, a, gen):
+                            break
                         continue
                     if hasil == "cooldown":
                         pending = tugas
