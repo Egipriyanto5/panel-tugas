@@ -473,6 +473,99 @@ with tempfile.TemporaryDirectory() as td:
         and "di-restart" in msg
         and acc["_rt"]["status"] != "dimatikan")
 
+# rotasi IP otomatis: 429/koneksi gagal -> IP baru, retry tugas sama;
+# FeedbackRequired/challenge TIDAK rotasi (STOP/istirahat)
+cek("perlu_ganti_ip: 429 + koneksi ya, feedback/challenge tidak",
+    eng.perlu_ganti_ip("ClientThrottledError: 429 Too Many Requests")
+    and eng.perlu_ganti_ip(
+        "ClientConnectionError: SSLError curl transport failed")
+    and not eng.perlu_ganti_ip("FeedbackRequired: feedback_required")
+    and not eng.perlu_ganti_ip("AccountSuspended: challenge_required")
+    and not eng.perlu_ganti_ip("gagal sekali"))
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account(
+        {"nama": "rotasi1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 123})
+    acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc)
+    st.settings.update(paralel=5, jeda_menit=6, proxy_on=True,
+                       proxy_host="gw.dataimpulse.com", proxy_port=823,
+                       proxy_user="user123__cr.id",
+                       proxy_pass="rahasia-dummy")
+    kejadian = []
+    e = eng.Engine(st, kejadian.append)
+    e.show_profile = lambda a, force=False: None
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
+    tidur = []
+    e._sleep = lambda sec, a=None, gen=None: tidur.append(sec) or True
+    e._post = lambda a, path, body=None: (
+        {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"code": "queued"})
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 55, "target": "@sama", "reward": 1},
+         "action": "follow"}]
+    # 429 sekali -> rotasi 1x -> sukses tugas yang sama
+    coba = [0]
+
+    def action_429(act, target, a, proxy=None):
+        coba[0] += 1
+        if coba[0] == 1:
+            return {"status": "stop",
+                    "info": "ClientThrottledError: 429 Too Many Requests"}
+        a["enabled"] = False
+        return {"status": "ok", "info": "follow OK"}
+    eng.ig.do_action = action_429
+    e._jalan_isi(acc, e.generation)
+    cek("429: ganti IP otomatis 1x, retry tugas sama, Q tercatat",
+        coba[0] == 2 and acc["proxy_salt"] == 1
+        and acc["queue"] == [55]
+        and any("429, ganti IP otomatis (generasi 1), retry 1/3" in k
+                for k in kejadian)
+        and any(30 <= s <= 60 for s in tidur))
+    # error koneksi terus: rotasi maks 3x lalu macet, tidak loop selamanya
+    acc.update(enabled=True, history=[], queue=[], claimed=[],
+               proxy_salt=0)
+    acc["_rt"].update(macet_count=0, info="")
+    kejadian.clear()
+    coba[0] = 0
+
+    def action_koneksi(act, target, a, proxy=None):
+        coba[0] += 1
+        if coba[0] > 6:
+            a["enabled"] = False
+        return {"status": "macet",
+                "info": "ClientConnectionError: SSLError curl "
+                        "private transport failed (SSLError)"}
+    eng.ig.do_action = action_koneksi
+    e._jalan_isi(acc, e.generation)
+    cek("koneksi gagal: rotasi maks 3x per tugas lalu macet",
+        acc["proxy_salt"] == 3
+        and sum("ganti IP otomatis" in k for k in kejadian) == 3
+        and acc["_rt"]["macet_count"] >= 1)
+    # FeedbackRequired: STOP, salt tidak naik
+    acc.update(enabled=True, history=[], queue=[], claimed=[],
+               proxy_salt=0)
+    eng.ig.do_action = lambda act, target, a, proxy=None: {
+        "status": "stop",
+        "info": "FeedbackRequired: feedback_required dibatasi"}
+    e._jalan_isi(acc, e.generation)
+    cek("FeedbackRequired: STOP tanpa rotasi IP",
+        acc["proxy_salt"] == 0 and acc["_rt"]["status"] == "STOP")
+    # proxy mati: retry tanpa salt
+    st.settings["proxy_on"] = False
+    acc.update(enabled=True, history=[], queue=[], claimed=[],
+               proxy_salt=0)
+    kejadian.clear()
+    coba[0] = 0
+    eng.ig.do_action = action_429
+    e._jalan_isi(acc, e.generation)
+    cek("proxy mati: 429 retry tanpa ganti IP, salt tetap",
+        acc["proxy_salt"] == 0 and acc["queue"] == [55]
+        and any("proxy mati, retry tanpa ganti IP" in k
+                for k in kejadian))
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

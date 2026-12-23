@@ -171,6 +171,12 @@ Telegram diisi).
    itu saja kalau IP-nya lagi jelek, mis. error koneksi berulang;
    akun lain tidak berubah, akunnya di-restart biar IP baru
    langsung kepakai), **Pasang/Ganti Cookie**, **Hapus Akun**.
+   Error 429 (Too Many Requests) dan error koneksi proxy
+   (mis. `ClientConnectionError`/SSL) sekarang otomatis ganti IP
+   sendiri lalu retry tugas yang sama, maksimal 3x per tugas;
+   catatannya muncul di Kejadian terakhir. Action block
+   (`FeedbackRequired`) dan challenge tetap STOP/istirahat,
+   tidak ikut ganti IP.
 6. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
    memasukkan file backup dari aplikasi HP / VPS lain.
 7. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,

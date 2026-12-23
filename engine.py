@@ -6,6 +6,8 @@ Mirrors the Android app Engine.java:
 - /start SLOTS_TAKEN and TASK_IN_PROGRESS = skip to next task
 - rolling caps (default 10/hour, 240/day), 6-minute delay + jitter
 - macet retry after 60s, STOP exceptions freeze the account + notify
+- 429/connection errors: auto-rotate proxy IP + retry same task
+  (max 3 rotations/task; FeedbackRequired/challenge still STOP)
 - balance/A/R refresh hourly, /cek forces it
 """
 import hashlib
@@ -111,6 +113,30 @@ def proxy_public(settings):
         "proxy_user": settings.get("proxy_user") or "",
         "proxy_pass_set": bool(settings.get("proxy_pass")),
     }
+
+
+MAX_ROTASI_IP = 3   # auto IP rotations per task before macet
+
+# Errors where the exit IP is the problem, not the account: IG
+# throttling (429) or the proxy connection itself dying. Retry the
+# same task from a fresh sticky IP. FeedbackRequired / suspended /
+# challenge are account-level: never rotate, STOP and rest.
+_ROTASI_IP = re.compile(
+    r"ClientThrottledError|RateLimitError|Too Many Requests|\b429\b"
+    r"|ClientConnectionError|ConnectionError|SSLError|SSL Error"
+    r"|transport failed|ConnectTimeout|ReadTimeout|timed out",
+    re.IGNORECASE)
+_JANGAN_ROTASI = re.compile(
+    r"FeedbackRequired|AccountSuspended|ChallengeRequired"
+    r"|LoginRequired|PleaseWaitFewMinutes|feedback_required"
+    r"|challenge_required", re.IGNORECASE)
+
+
+def perlu_ganti_ip(info):
+    """True when an IG error should auto-rotate the proxy IP."""
+    teks = str(info or "")
+    return bool(_ROTASI_IP.search(teks)
+                and not _JANGAN_ROTASI.search(teks))
 
 
 # ---------- pure helpers (unit-tested) ----------
@@ -722,12 +748,15 @@ class Engine:
                 a["settings"] = fr["settings"]
                 a["sessionid"] = fr.get("sessionid") or a["sessionid"]
                 self.store.save()
-            if fr.get("status") == "stop":
-                a["_rt"]["info"] = fr.get("info", "")
-                return "stop", False
             if fr.get("status") != "ok":
                 a["_rt"]["info"] = fr.get("info", "")
-                return "macet", False
+                # 429 / dead proxy connection: IP problem, not
+                # account. Caller rotates IP + retries same task.
+                # FeedbackRequired/challenge stay STOP/rest.
+                if perlu_ganti_ip(fr.get("info")):
+                    return "ganti_ip", False
+                return ("stop" if fr.get("status") == "stop"
+                        else "macet"), False
             executed = True
             if not self._sleep((r.get("submit_after_sec") or 5) + 2, a, gen):
                 return "queued", True
@@ -751,7 +780,34 @@ class Engine:
             return "queued", True
         except Exception as e:
             a["_rt"]["info"] = f"{type(e).__name__}: {e}"
+            if not executed and perlu_ganti_ip(a["_rt"]["info"]):
+                return "ganti_ip", False
             return "macet", executed
+
+    def _rotasi_ip_otomatis(self, a, gen, percobaan):
+        """429/koneksi gagal: bump this account's proxy salt (new
+        exit IP), log kejadian, wait 30-60s interruptibly, caller
+        retries the same claimed task. Proxy off: no salt, just
+        wait + retry. False = stop requested during the wait."""
+        rt = a["_rt"]
+        sebab = ("429" if re.search(r"429|Throttled|RateLimit|"
+                                    r"Too Many", rt.get("info", ""),
+                                    re.IGNORECASE)
+                 else "koneksi gagal")
+        if self.proxy_url_for(a):
+            a["proxy_salt"] = _salt(a.get("proxy_salt")) + 1
+            self.store.save()
+            pesan = (f"[{a['nama']}] {sebab}, ganti IP otomatis "
+                     f"(generasi {a['proxy_salt']}), retry "
+                     f"{percobaan}/{MAX_ROTASI_IP}")
+        else:
+            pesan = (f"[{a['nama']}] {sebab}, proxy mati, retry "
+                     f"tanpa ganti IP {percobaan}/{MAX_ROTASI_IP}")
+        self.notify(pesan)
+        tunggu = 30 + self.rnd.randint(0, 30)
+        rt.update(status="jeda", info=pesan.split("] ", 1)[-1],
+                  jeda_sampai=time.time() + tunggu)
+        return self._sleep(tunggu, a, gen)
 
     def _jalan(self, a, gen):
         rt = a["_rt"]
@@ -783,9 +839,21 @@ class Engine:
                           jeda_sampai=0)
                 return
             rt.update(status="login", jeda_sampai=0)
-            sesi = ig.check_account(a, proxy=self.proxy_url_for(a))
-            if sesi.get("settings"):
-                a["settings"] = sesi["settings"]
+            sesi = {}
+            for percobaan in range(MAX_ROTASI_IP + 1):
+                sesi = ig.check_account(a, proxy=self.proxy_url_for(a))
+                if sesi.get("settings"):
+                    a["settings"] = sesi["settings"]
+                if sesi.get("status") != "macet" \
+                        or not perlu_ganti_ip(sesi.get("info")) \
+                        or percobaan >= MAX_ROTASI_IP:
+                    break
+                rt["info"] = sesi.get("info", "")
+                if not self._rotasi_ip_otomatis(a, gen, percobaan + 1):
+                    rt.update(status=self._status_berhenti(a, gen),
+                              jeda_sampai=0)
+                    return
+                rt.update(status="login", jeda_sampai=0)
             if sesi.get("status") == "macet":
                 rt.update(status="macet", info=sesi.get("info", ""))
                 self.notify(f"[{a['nama']}] cek sesi macet: "
@@ -804,6 +872,7 @@ class Engine:
             self.show_profile(a)
             s = self.store.settings
             pending = None   # claimed task to finish before any new claim
+            rotasi = 0       # auto IP rotations for the pending task
             while not self._berhenti(a, gen):
                 state, wait = cap_wait(a["history"], time.time(),
                                        s["max_jam"], s["max_hari"])
@@ -867,6 +936,7 @@ class Engine:
                     if hasil == "penuh":
                         rt["status"] = "penuh"
                         pending = None
+                        rotasi = 0
                         continue
                     if hasil == "cooldown":
                         pending = tugas
@@ -877,6 +947,17 @@ class Engine:
                         progres = True   # no extra nunggu sleep
                         self._sleep(tunggu, a, gen)
                         break
+                    if hasil == "ganti_ip" and rotasi < MAX_ROTASI_IP:
+                        # 429/koneksi: IP baru otomatis, retry tugas
+                        # yang sama (pending), jangan claim baru.
+                        rotasi += 1
+                        pending = tugas
+                        progres = True
+                        if not self._rotasi_ip_otomatis(a, gen, rotasi):
+                            break
+                        break
+                    if hasil == "ganti_ip":
+                        hasil = "macet"   # rotasi habis: macet biasa
                     if hasil == "stop":
                         rt.update(status="STOP", target="-", jeda_sampai=0)
                         self.store.save()
@@ -903,6 +984,7 @@ class Engine:
                     # full jeda below before any next task.
                     rt["macet_count"] = 0
                     pending = None
+                    rotasi = 0
                     if row.get("id") in a.get("claimed", []):
                         a["claimed"].remove(row.get("id"))
                     if row.get("id") not in a["queue"]:
