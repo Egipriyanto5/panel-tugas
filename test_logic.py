@@ -825,6 +825,47 @@ cek("stats id span valid, tidak ada teks literal id=",
     all(f'<span id="st_{k}">0</span>' in dash.DASH_HTML
         for k in ["aktif","jeda","stop","macet","wd"])
     and '</i> id="st_' not in dash.DASH_HTML)
+# Q macet 24 Des: rebutan claim antar akun + penuh cache + prune Q
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    a1 = eng.normalize_account({"nama": "q1", "sessionid": "s",
+        "cookie_kd": "k", "cookie_token": "t", "account_id": 1})
+    a2 = eng.normalize_account({"nama": "q2", "sessionid": "s",
+        "cookie_kd": "k", "cookie_token": "t", "account_id": 2})
+    for a in (a1, a2):
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+        st.accounts.append(a)
+    e = eng.Engine(st, lambda t: None)
+    a2["queue"] = [101]                 # sudah di-Q akun lain
+    e.task_inflight[102] = "q2"         # lagi dikerjain akun lain
+    e.penuh_cache["q1"] = {103: time.time() + 600}   # SLOTS_TAKEN
+    a1["queue"] = [104]                 # sudah di-Q sendiri
+    rows = {1: [{"id": i, "target": f"@t{i}", "reward": 9 - i,
+                 "action": "follow"} for i in (101, 102, 103, 104)],
+            2: [{"id": 201, "target": "@bebas", "reward": 1,
+                 "action": "follow"}]}
+    e._ambil_rows = lambda a, action, page=1: \
+        rows.get(page, []) if action == "follow" else []
+    hasil = e._ambil_tugas(a1)
+    cek("ambil tugas: skip rebutan/penuh/Q, ambil halaman 2",
+        [t["row"]["id"] for t in hasil] == [201])
+    # reserve konflik: penuh tanpa panggil /start
+    e.task_inflight[201] = "q2"
+    panggil = []
+    e._post = lambda a, path, body=None: panggil.append(path) or {}
+    hasil, executed = e._kerjakan(
+        a1, {"row": {"id": 201, "target": "@bebas"}, "action": "follow"},
+        "@bebas")
+    cek("tugas inflight akun lain: penuh tanpa start",
+        (hasil, executed) == ("penuh", False) and not panggil)
+    # prune Q >2 jam
+    a1["queue"] = [1, 2]
+    a1["queue_ts"] = {"1": time.time() - 8000, "2": time.time()}
+    e._prune_queue(a1)
+    cek("prune Q lama >2 jam", a1["queue"] == [2])
+
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

@@ -688,6 +688,7 @@ def normalize_account(row):
         "pr_username": row.get("pr_username") or row.get("prUsername") or "",
         "account_id": row.get("account_id") or row.get("accountId") or 0,
         "queue": row.get("queue") or [],
+        "queue_ts": row.get("queue_ts") or {},
         "claimed": row.get("claimed") or [],
         "history": [t / 1000 if t > 10_000_000_000 else t
                     for t in (row.get("history") or [])],
@@ -740,6 +741,8 @@ class Engine:
         self.wd_locks = {}       # nama -> Lock around WD submit
         self.stop_akun = {}      # nama -> Event, per-account stop
         self.restart_akun = set()  # nama pending GANTI IP restart
+        self.task_inflight = {}  # tid -> nama, anti rebutan antar akun
+        self.penuh_cache = {}    # nama -> {tid: expiry} SLOTS_TAKEN
         self.generation = 0      # bumped on global stop / fresh start
         self.lock = threading.RLock()
         self.sem = threading.Semaphore(store.settings["paralel"])
@@ -868,7 +871,22 @@ class Engine:
         self.store.save()
         return bal
 
+    def _prune_queue(self, a):
+        """Q = submitted awaiting verification (~60 min). Drop
+        entries older than 2h so Q tracks reality instead of
+        growing forever until manual CEK."""
+        now = time.time()
+        ts = a.setdefault("queue_ts", {})
+        sisa = []
+        for tid in a.get("queue") or []:
+            ts.setdefault(str(tid), now)
+            if now - ts[str(tid)] < 7200:
+                sisa.append(tid)
+        a["queue"] = sisa
+        a["queue_ts"] = {str(t): ts[str(t)] for t in sisa}
+
     def show_profile(self, a, force_balance=False):
+        self._prune_queue(a)
         for fn in (lambda: self.fetch_profile(a),
                    lambda: a.__setitem__("review", self.count_review(a)),
                    lambda: self.ambil_balance(a, force_balance)):
@@ -1140,26 +1158,48 @@ class Engine:
             if a is not None:
                 time.sleep(min(0.5, sisa))
 
-    def _ambil_rows(self, a, action):
-        r = self._get(a, "/api/cabinet/tasks/list?sort=reward&p=1"
+    def _ambil_rows(self, a, action, page=1):
+        r = self._get(a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
                          f"&net=instagram&action={action}")
         return ((r.get("list") or {}).get("rows")) or []
 
+    def _tugas_terlarang(self, a):
+        """Task ids this account must not claim now: already queued
+        here, claimed/queued by another of our accounts, in flight
+        in another worker, or recently SLOTS_TAKEN/TASK_IN_PROGRESS
+        (penuh cache). Live bug 24 Des: all 18 accounts fetched the
+        same top-reward page and raced the same ids; losers looped
+        start->penuh forever, follow never executed, Q stuck."""
+        now = time.time()
+        larang = set(a.get("queue") or [])
+        with self.lock:
+            larang |= {tid for tid, nama in self.task_inflight.items()
+                       if nama != a["nama"]}
+            cache = self.penuh_cache.get(a["nama"], {})
+            larang |= {tid for tid, exp in cache.items() if exp > now}
+        for lain in self.store.accounts:
+            if lain["nama"] != a["nama"]:
+                larang |= set(lain.get("queue") or [])
+                larang |= set(lain.get("claimed") or [])
+        return larang
+
     def _ambil_tugas(self, a):
-        follow = like = None
-        gagal = None
-        try:
-            follow = self._ambil_rows(a, "follow")
-        except Exception as e:
-            gagal = e
-        try:
-            like = self._ambil_rows(a, "like")
-        except Exception as e:
-            gagal = gagal or e
-        merged = merge_tasks(follow, like)
-        if not merged and gagal:
-            raise gagal
-        return merged
+        follow, like, gagal = [], [], None
+        for page in (1, 2, 3):
+            for action, acc in (("follow", follow), ("like", like)):
+                try:
+                    acc.extend(self._ambil_rows(a, action, page))
+                except Exception as e:
+                    gagal = gagal or e
+            merged = merge_tasks(follow, like)
+            larang = self._tugas_terlarang(a)
+            bersih = [t for t in merged
+                      if t["row"].get("id") not in larang]
+            if len(bersih) >= 5 or page == 3:
+                if not bersih and gagal and not merged:
+                    raise gagal
+                return bersih
+        return []
 
     def _exec_lock(self, nama):
         with self.lock:
@@ -1174,6 +1214,11 @@ class Engine:
         follow, Q/progress stayed 0, 3 follows in a row.)"""
         row, tid = tugas["row"], tugas["row"].get("id")
         executed = False
+        with self.lock:
+            pemilik = self.task_inflight.get(tid)
+            if pemilik and pemilik != a["nama"]:
+                return "penuh", False   # akun kita lain lagi kerjain
+            self.task_inflight[tid] = a["nama"]
         try:
             try:
                 soc_id = int(a.get("account_id") or 0)
@@ -1259,6 +1304,10 @@ class Engine:
             if not executed and perlu_ganti_ip(a["_rt"]["info"]):
                 return "ganti_ip", False
             return "macet", executed
+        finally:
+            with self.lock:
+                if self.task_inflight.get(tid) == a["nama"]:
+                    del self.task_inflight[tid]
 
     def _rotasi_ip_otomatis(self, a, gen, percobaan):
         """429/koneksi gagal: bump this account's proxy salt (new
@@ -1413,6 +1462,10 @@ class Engine:
                         rt["status"] = "penuh"
                         pending = None
                         rotasi = 0
+                        with self.lock:
+                            self.penuh_cache.setdefault(
+                                a["nama"], {})[row.get("id")] = \
+                                time.time() + 600
                         continue
                     if hasil == "cooldown":
                         pending = tugas
@@ -1465,6 +1518,8 @@ class Engine:
                         a["claimed"].remove(row.get("id"))
                     if row.get("id") not in a["queue"]:
                         a["queue"].append(row.get("id"))
+                    a.setdefault("queue_ts", {})[
+                        str(row.get("id"))] = time.time()
                     a["history"] = [t for t in a["history"]
                                     if time.time() - t < 86400]
                     a["history"].append(time.time())
