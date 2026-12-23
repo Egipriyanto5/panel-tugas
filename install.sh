@@ -3,10 +3,36 @@
 # Cara pakai (tempel di terminal VPS):
 #   curl -fsSL https://raw.githubusercontent.com/Egipriyanto5/panel-tugas/main/install.sh | bash
 # Aman dijalankan ulang: update kode + restart, data/ dan .env tidak dihapus.
+# Dua mode, terdeteksi otomatis:
+#   INSTAL BARU - belum ada .env: buat password dashboard sendiri,
+#                 data kosong, proxy mati. Tidak ada password bawaan.
+#   UPDATE      - .env sudah ada: data/.env/proxy dipertahankan,
+#                 password tidak ditanya lagi.
 set -euo pipefail
 
 REPO_URL="https://github.com/Egipriyanto5/panel-tugas.git"
 DIR="${PANEL_DIR:-$HOME/panel-tugas}"
+
+# --- Deteksi mode di awal ---
+if [ -f "$DIR/.env" ] && grep -q '^DASHBOARD_PASSWORD=.' "$DIR/.env" \
+   && ! grep -q 'ISI_PASSWORD' "$DIR/.env"; then
+  PANEL_MODE="UPDATE"
+else
+  PANEL_MODE="INSTAL BARU"
+fi
+if [ -z "${PANEL_IN_REPO:-}" ]; then
+echo "=================================================="
+if [ "$PANEL_MODE" = "UPDATE" ]; then
+  echo " MODE: UPDATE (sudah terpasang)"
+  echo " Data akun, password dashboard, dan proxy yang sudah"
+  echo " tersimpan dipertahankan. Password tidak ditanya lagi."
+else
+  echo " MODE: INSTAL BARU (fresh)"
+  echo " Kamu akan buat password dashboard sendiri, data mulai"
+  echo " kosong, proxy mati. Tidak ada password bawaan."
+fi
+echo "=================================================="
+fi
 
 # Kalau dijalankan lewat pipe (curl | bash), file ini tidak ada di disk:
 # clone / update repo dulu, lalu jalankan installer dari dalam repo.
@@ -22,7 +48,7 @@ if [ ! -f "$(dirname "$0")/bot.py" ] || [ -z "${PANEL_IN_REPO:-}" ]; then
     git clone "$REPO_URL" "$DIR"
   fi
   cd "$DIR"
-  PANEL_IN_REPO=1 exec bash "$DIR/install.sh"
+  PANEL_IN_REPO=1 PANEL_MODE="$PANEL_MODE" exec bash "$DIR/install.sh"
 fi
 
 cd "$DIR"
@@ -92,7 +118,11 @@ IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | 
 echo ""
 echo "=================================================="
 echo " BERHASIL. Dashboard:  http://$IP:$PORT"
-echo " Login pakai password yang barusan kamu buat."
+if [ "$PANEL_MODE" = "UPDATE" ]; then
+  echo " Login pakai password dashboard kamu yang lama."
+else
+  echo " Login pakai password yang barusan kamu buat."
+fi
 echo " Kalau tidak kebuka: buka port TCP $PORT di firewall VPS"
 echo " (Tencent Cloud: Firewall > tambah aturan inbound TCP $PORT)."
 echo "=================================================="

@@ -2,19 +2,46 @@
 
 ## Pasang 1 perintah (VPS Ubuntu)
 
-Tempel 1 baris ini di terminal VPS, lalu ikuti pertanyaan passwordnya:
+Perintahnya sama buat instal baru dan update. Installer mendeteksi
+sendiri modenya dan mencetaknya di awal:
+**MODE: INSTAL BARU** atau **MODE: UPDATE**.
+
+### Instal baru (buat teman / orang lain, fresh)
+
+Tempel 1 baris ini di terminal VPS kamu sendiri:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Egipriyanto5/panel-tugas/main/install.sh | bash
 ```
 
-Installer akan download kode, minta kamu buat password dashboard
-(input tersembunyi), lalu menjalankan layanannya (Docker kalau ada,
-selain itu venv + systemd) dan mencetak alamat dashboard-nya.
-Jalankan perintah yang sama lagi kapan pun buat update — data dan
-password tidak akan terhapus.
+- Installer mencetak **MODE: INSTAL BARU**, download kode, lalu
+  minta kamu **buat password dashboard sendiri** (input tersembunyi,
+  diketik 2 kali buat konfirmasi).
+- **Tidak ada password bawaan/default.** Password yang kamu buat di
+  situ hanya ada di VPS kamu, tidak sama dengan punya orang lain.
+- Data mulai kosong (belum ada akun), proxy mati. Akun, cookie, dan
+  proxy kamu isi sendiri lewat dashboard setelah login.
+- Tiap VPS berdiri sendiri: password, data akun, dan proxy
+  masing-masing, tidak nyampur dengan instalasi orang lain.
+- Selesai, installer mencetak alamat dashboard-nya. Kalau tidak
+  kebuka, buka port TCP 18081 di firewall VPS kamu.
 
-Cara manual:
+### Update (yang sudah terpasang)
+
+Jalankan perintah yang sama persis di VPS yang sudah ada Panel
+Tugas-nya:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Egipriyanto5/panel-tugas/main/install.sh | bash
+```
+
+- Installer mencetak **MODE: UPDATE**.
+- Kode diperbarui + layanan di-restart. **Data akun, password
+  dashboard, dan setting proxy yang sudah tersimpan dipertahankan**
+  — password tidak ditanya lagi, tidak perlu isi proxy ulang.
+- Aman dijalankan kapan pun ada versi baru.
+
+Cara manual (instal baru maupun update):
 
 ```bash
 git clone https://github.com/Egipriyanto5/panel-tugas.git
