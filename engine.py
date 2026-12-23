@@ -333,6 +333,7 @@ def normalize_account(row):
         "pr_username": row.get("pr_username") or row.get("prUsername") or "",
         "account_id": row.get("account_id") or row.get("accountId") or 0,
         "queue": row.get("queue") or [],
+        "claimed": row.get("claimed") or [],
         "history": [t / 1000 if t > 10_000_000_000 else t
                     for t in (row.get("history") or [])],
         "balance": row.get("balance", -1),
@@ -365,6 +366,8 @@ class Engine:
         self.running = False
         self.stop_flag = threading.Event()
         self.aktif = {}          # nama -> run generation of its worker
+        self.threads = {}        # nama -> worker Thread (alive guard)
+        self.exec_locks = {}     # nama -> Lock around IG execution
         self.stop_akun = {}      # nama -> Event, per-account stop
         self.generation = 0      # bumped on global stop / fresh start
         self.lock = threading.RLock()
@@ -386,12 +389,20 @@ class Engine:
 
     def _get(self, a, path):
         r = requests.get(BASE + path, headers=self._headers(a), timeout=30)
-        return r.json()
+        try:
+            return r.json()
+        except Exception:
+            raise Exception(f"HTTP {r.status_code} bukan JSON: "
+                            f"{r.text[:120]!r}")
 
     def _post(self, a, path, body=None):
         r = requests.post(BASE + path, headers=self._headers(a),
                           json=body or {}, timeout=30)
-        return r.json()
+        try:
+            return r.json()
+        except Exception:
+            raise Exception(f"HTTP {r.status_code} bukan JSON: "
+                            f"{r.text[:120]!r}")
 
     def fetch_profile(self, a):
         r = self._get(a, "/api/cabinet/profile")
@@ -535,42 +546,98 @@ class Engine:
             raise gagal
         return merged
 
+    def _exec_lock(self, nama):
+        with self.lock:
+            return self.exec_locks.setdefault(nama, threading.Lock())
+
     def _kerjakan(self, a, tugas, target, gen=None):
+        """Returns (hasil, executed). executed=True once the IG
+        action itself succeeded, whatever api-check says after:
+        the follow already happened, so the caller MUST record
+        progress/queue and take the full jeda. (Live bug 23 Des:
+        follow OK but check not queued -> only 60s macet, next
+        follow, Q/progress stayed 0, 3 follows in a row.)"""
         row, tid = tugas["row"], tugas["row"].get("id")
+        executed = False
         try:
+            try:
+                soc_id = int(a.get("account_id") or 0)
+            except Exception:
+                soc_id = 0
+            if not soc_id:
+                # start without social_account_id claims the task
+                # but api-check never queues it (Tugas saya kosong)
+                self.fetch_profile(a)
+                soc_id = int(a.get("account_id") or 0)
+                self.store.save()
             r = self._post(a, f"/api/tasks/{tid}/start",
-                           {"social_account_id": a.get("account_id") or 0})
+                           {"social_account_id": soc_id})
+            self.notify(f"[{a['nama']}] start tugas {tid} "
+                        f"{tugas['action']} {target}: ok={r.get('ok')} "
+                        f"code={r.get('code')} soc_id={soc_id}")
             if not r.get("ok"):
                 kode = r.get("code") or ""
-                if kode in ("SLOTS_TAKEN", "TASK_IN_PROGRESS"):
-                    return "penuh"
-                a["_rt"]["info"] = "start: " + (kode or json.dumps(r)[:200])
-                return "macet"
-            fr = ig.do_action(tugas["action"], target, a)
+                if kode == "COOLDOWN":
+                    # pr.social cooldown between task starts (live
+                    # 23 Des after claiming several tasks fast).
+                    # Wait it out with countdown, do not macet-loop
+                    # hammering /start every 60s.
+                    tunggu = (r.get("wait") or r.get("wait_sec")
+                              or r.get("cooldown") or r.get("cooldown_sec")
+                              or r.get("retry_after")
+                              or (r.get("wait_min") or 0) * 60
+                              or self.store.settings["jeda_menit"] * 60)
+                    a["_rt"]["cooldown_wait"] = max(30, int(tunggu))
+                    a["_rt"]["info"] = "cooldown pr.social, tunggu dulu"
+                    return "cooldown", False
+                if kode == "TASK_IN_PROGRESS" \
+                        and tid in a.setdefault("claimed", []):
+                    pass    # our own earlier claim: execute it now
+                elif kode in ("SLOTS_TAKEN", "TASK_IN_PROGRESS"):
+                    return "penuh", False
+                else:
+                    a["_rt"]["info"] = "start: " + (
+                        kode or json.dumps(r)[:200])
+                    return "macet", False
+            if tid not in a.setdefault("claimed", []):
+                a["claimed"].append(tid)
+                self.store.save()
+            with self._exec_lock(a["nama"]):
+                fr = ig.do_action(tugas["action"], target, a)
             if fr.get("settings"):
                 a["settings"] = fr["settings"]
                 a["sessionid"] = fr.get("sessionid") or a["sessionid"]
                 self.store.save()
             if fr.get("status") == "stop":
                 a["_rt"]["info"] = fr.get("info", "")
-                return "stop"
+                return "stop", False
             if fr.get("status") != "ok":
                 a["_rt"]["info"] = fr.get("info", "")
-                return "macet"
+                return "macet", False
+            executed = True
             if not self._sleep((r.get("submit_after_sec") or 5) + 2, a, gen):
-                return "belum"
+                return "queued", True
             for _ in range(r.get("attempts_max") or 5):
                 c = self._post(a, f"/api/tasks/{tid}/api-check")
-                if c.get("found"):
-                    return "ok"
-                if c.get("code") == "queued":
-                    return "queued"
+                self.notify(
+                    f"[{a['nama']}] api-check {tid}: "
+                    f"code={c.get('code')} found={c.get('found')} "
+                    f"status={c.get('status')} wait={c.get('wait')} "
+                    f"wait_min={c.get('wait_min')}")
+                if c.get("found") or c.get("status") in (
+                        "approved", "done", "ok"):
+                    return "ok", True
+                if c.get("code") == "queued" or c.get("wait_min") \
+                        or c.get("status") == "pending_review":
+                    return "queued", True
                 if not self._sleep((c.get("wait") or 3) + 2, a, gen):
-                    return "belum"
-            return "belum"
+                    return "queued", True
+            # Check never confirmed, but the follow is real and
+            # pr.social verifies later: count it as queued.
+            return "queued", True
         except Exception as e:
             a["_rt"]["info"] = f"{type(e).__name__}: {e}"
-            return "macet"
+            return "macet", executed
 
     def _jalan(self, a, gen):
         rt = a["_rt"]
@@ -620,6 +687,7 @@ class Engine:
             self.store.save()
             self.show_profile(a)
             s = self.store.settings
+            pending = None   # claimed task to finish before any new claim
             while not self._berhenti(a, gen):
                 state, wait = cap_wait(a["history"], time.time(),
                                        s["max_jam"], s["max_hari"])
@@ -631,8 +699,25 @@ class Engine:
                     if not self._sleep(min(30, wait), a, gen):
                         break
                     continue
+                # Hard minimum gap since the last executed task,
+                # from persisted history: even a duplicate worker
+                # or a restart cannot follow twice inside one jeda.
+                if a["history"]:
+                    sisa = (max(a["history"])
+                            + max(30, s["jeda_menit"] * 60 - 30)
+                            - time.time())
+                    if sisa > 0:
+                        rt.update(status="jeda",
+                                  jeda_sampai=time.time() + sisa)
+                        if not self._sleep(min(30, sisa), a, gen):
+                            break
+                        continue
                 try:
-                    tasks = self._ambil_tugas(a)
+                    # Claim ONE, execute ONE: a claimed-but-unfinished
+                    # task is retried first; never claim the next
+                    # task while one is still pending (live bug:
+                    # 3 targets claimed, only the 3rd followed).
+                    tasks = [pending] if pending else self._ambil_tugas(a)
                     if not tasks:
                         raise Exception("list kosong")
                 except Exception as e:
@@ -662,17 +747,31 @@ class Engine:
                             continue
                     rt.update(status=tugas["action"], target=target,
                               jeda_sampai=0)
-                    hasil = self._kerjakan(a, tugas, target, gen)
+                    hasil, executed = self._kerjakan(a, tugas, target, gen)
                     if hasil == "penuh":
                         rt["status"] = "penuh"
+                        pending = None
                         continue
+                    if hasil == "cooldown":
+                        pending = tugas
+                        tunggu = rt.get("cooldown_wait") or \
+                            s["jeda_menit"] * 60
+                        rt.update(status="cooldown",
+                                  jeda_sampai=time.time() + tunggu)
+                        progres = True   # no extra nunggu sleep
+                        self._sleep(tunggu, a, gen)
+                        break
                     if hasil == "stop":
                         rt.update(status="STOP", target="-", jeda_sampai=0)
                         self.store.save()
                         self.notify(f"[{a['nama']}] STOP/suspend: "
                                     f"{rt['info'][:200]}")
                         return
-                    if hasil == "macet":
+                    if hasil == "macet" and not executed:
+                        # If /start already claimed this task, retry
+                        # THIS task next, not a fresh claim.
+                        pending = tugas if row.get("id") in \
+                            a.get("claimed", []) else None
                         rt.update(status="macet",
                                   jeda_sampai=time.time() + 60)
                         rt["macet_count"] += 1
@@ -682,14 +781,21 @@ class Engine:
                                 f"{rt['info'][:160]}")
                         self._sleep(60, a, gen)
                         break
+                    # IG action succeeded (hasil ok/queued, or macet
+                    # in api-check after execution): record NOW so
+                    # progress x/240 and Q move immediately, then
+                    # full jeda below before any next task.
                     rt["macet_count"] = 0
-                    if hasil == "queued":
+                    pending = None
+                    if row.get("id") in a.get("claimed", []):
+                        a["claimed"].remove(row.get("id"))
+                    if row.get("id") not in a["queue"]:
                         a["queue"].append(row.get("id"))
                     a["history"] = [t for t in a["history"]
                                     if time.time() - t < 86400]
                     a["history"].append(time.time())
                     progres = True
-                    rt["status"] = hasil
+                    rt["status"] = "queued" if hasil == "macet" else hasil
                     self.store.save()
                     self.show_profile(a)
                     if not self._berhenti(a, gen):
@@ -713,13 +819,23 @@ class Engine:
 
     # control
     def _submit(self, a):
-        """Start one worker. Caller holds lock, running=True."""
+        """Start one worker. Caller holds lock, running=True.
+        Never two live workers for one account: a lingering worker
+        from a previous run (global stop/start race) blocks submit
+        until it actually exits."""
+        lama = self.threads.get(a["nama"])
+        if lama is not None and lama.is_alive():
+            self._stop_event(a["nama"]).clear()
+            return False
         self._stop_event(a["nama"]).clear()
         gen = self.generation
         self.aktif[a["nama"]] = gen
         a["_rt"].update(status="antri", jeda_sampai=0)
-        threading.Thread(target=self._worker, args=(a, gen),
-                         daemon=True).start()
+        t = threading.Thread(target=self._worker, args=(a, gen),
+                             daemon=True)
+        self.threads[a["nama"]] = t
+        t.start()
+        return True
 
     def start(self):
         """Global JALANKAN: only enabled LENGKAP accounts.
@@ -830,6 +946,16 @@ class Engine:
             with self.lock:
                 if self.aktif.get(a["nama"]) == gen:
                     del self.aktif[a["nama"]]
+                if self.threads.get(a["nama"]) is threading.current_thread():
+                    del self.threads[a["nama"]]
+                # Lingering worker from an older generation finally
+                # exited while a newer run wants this account:
+                # submit it now instead of leaving it dead.
+                if self.running and gen != self.generation \
+                        and a.get("enabled", True) \
+                        and account_state(a) == "LENGKAP" \
+                        and a["nama"] not in self.aktif:
+                    self._submit(a)
                 if not self.aktif:
                     self.running = False
 

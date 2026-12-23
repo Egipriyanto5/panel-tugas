@@ -140,7 +140,7 @@ font-weight:800;color:#fff}
 .name{font-weight:700;font-size:16px;word-break:break-all;flex:1}
 .st{border-radius:999px;padding:5px 12px;font-size:12px;
 font-weight:700;background:#263242;color:#8B98A9;white-space:nowrap}
-.st.jeda{color:#FFC24B}.st.follow,.st.like,.st.kerja{color:#2EE6A8}
+.st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B}.st.follow,.st.like,.st.kerja{color:#2EE6A8}
 .st.macet,.st.STOP,.st.ERROR{color:#FF5A5A}
 .bar{height:5px;background:#263242;border-radius:99px;margin:12px 0 4px;
 overflow:hidden}.bar i{display:block;height:100%;background:#2EE6A8}

@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -201,6 +202,114 @@ with tempfile.TemporaryDirectory() as td:
     cek("start akun tidak ada", "tidak ada" in e.start_account("zzz"))
     cek("stop akun tidak ada", "tidak ada" in e.stop_account("zzz"))
 
+
+# follow sukses tapi api-check tidak queued: tetap tercatat + jeda penuh
+# (bug live 23 Des: Q/progres 0, follow 3x beruntun)
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account(
+        {"nama": "tes1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 123})
+    acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc)
+    st.settings.update(paralel=5, jeda_menit=6)
+    e = eng.Engine(st, lambda t: None)
+    e.show_profile = lambda a, force=False: None
+    eng.ig.check_account = lambda a: {"status": "aktif"}
+    eksekusi, tidur = [], []
+    asli_sleep = e._sleep
+
+    def fake_sleep(sec, a=None, gen=None):
+        tidur.append(sec)
+        # majukan waktu semu: geser history ke belakang
+        acc["history"] = [t - sec for t in acc["history"]]
+        return True
+    e._sleep = fake_sleep
+
+    def fake_post(a, path, body=None):
+        if path.endswith("/start"):
+            return {"ok": True, "submit_after_sec": 0, "attempts_max": 2}
+        if path.endswith("/api-check"):
+            raise Exception("check timeout")   # macet SETELAH follow
+        return {}
+    e._post = fake_post
+
+    def fake_action(act, target, a):
+        eksekusi.append(target)
+        if len(eksekusi) >= 2:
+            a["enabled"] = False   # berhenti setelah tugas ke-2
+        return {"status": "ok", "info": "follow OK"}
+    eng.ig.do_action = fake_action
+    nomor = [0]
+
+    def fake_tugas(a):
+        nomor[0] += 1
+        return [{"row": {"id": nomor[0], "target": f"@t{nomor[0]}",
+                         "reward": 1}, "action": "follow"}]
+    e._ambil_tugas = fake_tugas
+    e._jalan_isi(acc, e.generation)
+    cek("follow sukses check macet: progres+Q tercatat",
+        len(eksekusi) == 2 and len(acc["history"]) == 2
+        and acc["queue"] == [1, 2])
+    cek("jeda penuh antar tugas (>=300s tercatat)",
+        sum(1 for s in tidur if s >= 300) >= 1)
+    # api-check queued/wait_min dikenali
+    e._post = lambda a, path, body=None: (
+        {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"wait_min": 60})
+    hasil, executed = e._kerjakan(
+        acc, {"row": {"id": 9, "target": "@x"}, "action": "follow"}, "@x")
+    cek("api-check wait_min = queued", (hasil, executed) == ("queued", True))
+    # worker dobel ditolak
+    e.running = True
+    e.threads["tes1"] = threading.current_thread()
+    cek("submit worker dobel ditolak", e._submit(acc) is False)
+    # COOLDOWN dari /start: status cooldown + tunggu, bukan macet
+    e._post = lambda a, path, body=None: {"ok": False,
+                                          "code": "COOLDOWN",
+                                          "wait_sec": 420}
+    hasil, executed = e._kerjakan(
+        acc, {"row": {"id": 10, "target": "@y"}, "action": "follow"}, "@y")
+    cek("start COOLDOWN ditunggu 420s",
+        (hasil, executed) == ("cooldown", False)
+        and acc["_rt"]["cooldown_wait"] == 420)
+    # claim satu: tugas ke-claim gagal eksekusi -> retry tugas sama,
+    # tidak claim tugas baru
+    acc["enabled"] = True
+    acc["history"] = []
+    acc["queue"] = []
+    acc["claimed"] = []
+    starts, follows = [], []
+    coba = [0]
+
+    def post2(a, path, body=None):
+        if path.endswith("/start"):
+            starts.append(path)
+            if len(starts) == 1:
+                return {"ok": True, "submit_after_sec": 0,
+                        "attempts_max": 1}
+            return {"ok": False, "code": "TASK_IN_PROGRESS"}
+        return {"code": "queued"}
+    e._post = post2
+
+    def action2(act, target, a):
+        follows.append(target)
+        coba[0] += 1
+        if coba[0] == 1:
+            return {"status": "macet", "info": "gagal sekali"}
+        a["enabled"] = False
+        return {"status": "ok", "info": "follow OK"}
+    eng.ig.do_action = action2
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 77, "target": "@satu", "reward": 2},
+         "action": "follow"},
+        {"row": {"id": 78, "target": "@dua", "reward": 1},
+         "action": "follow"}]
+    e._jalan_isi(acc, e.generation)
+    cek("claim satu: retry tugas sama, @dua tidak pernah di-claim",
+        follows == ["@satu", "@satu"] and acc["queue"] == [77]
+        and all("/77/" in p for p in starts))
 
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
