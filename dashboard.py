@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Panel Tugas real-time web dashboard (stdlib only, same process).
+
+Served in a thread next to the Telegram bot. Password from .env
+DASHBOARD_PASSWORD; if unset/placeholder the dashboard stays OFF.
+Only account names/status/balances are exposed after login — never
+sessions, cookies, accounts.json, or .env.
+"""
+import hmac
+import json
+import os
+import secrets
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import engine as eng
+import ig
+from collections import deque
+
+SESSIONS = {}               # token -> {"csrf": str, "created": float}
+SESSION_LOCK = threading.Lock()
+SESSION_TTL = 7 * 86400
+TELEGRAM_ON = False
+EVENTS = deque(maxlen=50)   # (timestamp, text), newest last
+EVENTS_LOCK = threading.Lock()
+
+
+def record_event(text):
+    with EVENTS_LOCK:
+        EVENTS.append((time.time(), str(text)[:500]))
+
+
+def status_dict(engine):
+    store = engine.store
+    s = store.settings
+    now = time.time()
+    accounts = []
+    total = 0.0
+    for a in list(store.accounts):
+        rt = a.get("_rt") or {}
+        bal = a.get("balance")
+        if bal is not None and bal >= 0:
+            total += bal
+        state = eng.account_state(a)
+        status = rt.get("status") or "antri"
+        if state != "LENGKAP" and status == "antri":
+            status = state
+        accounts.append({
+            "nama": a["nama"],
+            "status": status,
+            "state": state,
+            "tugas": len([t for t in a.get("history", [])
+                          if now - t < 86400]),
+            "max_hari": s["max_hari"],
+            "q": len(a.get("queue", [])),
+            "a": a.get("approved", -1),
+            "r": a.get("review", -1),
+            "jeda_sisa": max(0, int(rt.get("jeda_sampai", 0) - now)),
+            "balance": bal if (bal is not None and bal >= 0) else None,
+            "target": rt.get("target", "-"),
+            "info": rt.get("info", "") if status in (
+                "macet", "STOP", "SESI MATI", "ERROR") else "",
+        })
+    return {
+        "running": bool(engine.running),
+        "total_balance": round(total, 4),
+        "settings": {"paralel": s["paralel"], "max_jam": s["max_jam"],
+                     "max_hari": s["max_hari"],
+                     "jeda_menit": s["jeda_menit"]},
+        "accounts": accounts,
+        "telegram_on": TELEGRAM_ON,
+        "events": [{"time": int(t), "text": x}
+                   for t, x in reversed(list(EVENTS))],
+        "server_time": int(now),
+    }
+
+
+LOGIN_HTML = """<!doctype html><html lang="id"><head>
+<meta charset="utf-8"><meta name="viewport"
+content="width=device-width,initial-scale=1">
+<title>Panel Tugas - Login</title><style>
+*{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
+font-family:system-ui,sans-serif;display:flex;align-items:center;
+justify-content:center;min-height:100vh}
+.card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
+padding:28px;width:min(92vw,360px)}
+h1{margin:0 0 4px;font-size:26px}.sub{color:#8B98A9;margin:0 0 20px;
+font-size:14px}
+input{width:100%;padding:13px;border-radius:12px;border:1px solid
+#1E2A3A;background:#0D1420;color:#F2F6FA;font-size:16px}
+button{width:100%;margin-top:14px;padding:13px;border:0;
+border-radius:12px;background:#2EE6A8;color:#05231A;font-size:16px;
+font-weight:700}
+.err{color:#FF5A5A;font-size:14px;margin:12px 0 0}
+</style></head><body><form class="card" method="post" action="/login">
+<h1>Panel Tugas</h1><p class="sub">Masukkan password dashboard</p>
+<input type="password" name="password" autofocus
+autocomplete="current-password" placeholder="Password">
+<button type="submit">MASUK</button>
+__ERR__
+</form></body></html>"""
+
+DASH_HTML = """<!doctype html><html lang="id"><head>
+<meta charset="utf-8"><meta name="viewport"
+content="width=device-width,initial-scale=1">
+<title>Panel Tugas</title><style>
+*{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
+font-family:system-ui,sans-serif;padding:18px 14px 90px}
+.wrap{max-width:640px;margin:0 auto}
+.head{display:flex;justify-content:space-between;align-items:center}
+h1{margin:0;font-size:30px}
+.pill{border:1px solid #2EE6A8;color:#2EE6A8;border-radius:999px;
+padding:6px 14px;font-size:13px;font-weight:700}
+.pill.off{border-color:#8B98A9;color:#8B98A9}
+.sub{color:#8B98A9;margin:6px 0 16px;font-size:14px}
+.controls{display:flex;gap:10px;margin:0 0 16px}
+.controls button{flex:1;padding:14px 0;border:0;border-radius:14px;
+font-size:15px;font-weight:800;cursor:pointer}
+.jalan{background:#2EE6A8;color:#05231A}
+.cek{background:#263242;color:#F2F6FA}
+.stop{background:#2A1218;color:#FF5A5A}
+.card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
+padding:16px;margin:0 0 12px}
+.card.active{border-color:#14532d;background:#0d1f18}
+.row{display:flex;align-items:center;gap:12px}
+.avatar{width:52px;height:52px;border-radius:50%;flex:0 0 52px;
+display:flex;align-items:center;justify-content:center;font-size:22px;
+font-weight:800;color:#fff}
+.name{font-weight:700;font-size:16px;word-break:break-all;flex:1}
+.st{border-radius:999px;padding:5px 12px;font-size:12px;
+font-weight:700;background:#263242;color:#8B98A9;white-space:nowrap}
+.st.jeda{color:#FFC24B}.st.follow,.st.like,.st.kerja{color:#2EE6A8}
+.st.macet,.st.STOP,.st.ERROR{color:#FF5A5A}
+.bar{height:5px;background:#263242;border-radius:99px;margin:12px 0 4px;
+overflow:hidden}.bar i{display:block;height:100%;background:#2EE6A8}
+.prog{text-align:right;color:#8B98A9;font-size:13px}
+.meta{color:#8B98A9;font-size:14px;margin-top:6px}
+.target{color:#2EE6A8;font-size:14px;margin-top:4px;
+word-break:break-all}
+.info{color:#FF5A5A;font-size:14px;margin-top:4px;
+word-break:break-all}
+.settings{background:#121A26;border:1px solid #1E2A3A;
+border-radius:18px;padding:16px;margin-top:18px}
+.settings h2{margin:0 0 12px;font-size:17px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+label{color:#8B98A9;font-size:13px;display:block}
+input{width:100%;margin-top:5px;padding:11px;border-radius:11px;
+border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
+font-size:16px}
+.save{width:100%;margin-top:12px;padding:12px;border:0;
+border-radius:12px;background:#263242;color:#F2F6FA;font-weight:700}
+#msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:10px 0}
+.empty{color:#8B98A9;text-align:center;padding:30px 0}
+textarea{width:100%;margin-top:5px;padding:11px;border-radius:11px;
+border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
+font-size:14px;min-height:70px}
+.warn{color:#FFC24B;font-size:13px}
+.cardbtns{display:flex;gap:8px;margin-top:10px}
+.cardbtns button{flex:1;padding:9px 0;border:0;border-radius:10px;
+background:#263242;color:#F2F6FA;font-size:13px;font-weight:700}
+.cardbtns .del{background:#2A1218;color:#FF5A5A}
+.ev{color:#8B98A9;font-size:13px;padding:7px 0;
+border-bottom:1px solid #1E2A3A;word-break:break-word}
+.ev b{color:#F2F6FA;font-weight:600}
+</style></head><body><div class="wrap">
+<div class="head"><h1>Panel Tugas</h1><span class="pill" id="aktif">…</span>
+</div>
+<p class="sub" id="sub">memuat…</p>
+<div class="controls">
+<button class="jalan" onclick="control('jalan')">▶ JALANKAN</button>
+<button class="cek" onclick="control('cek')">CEK</button>
+<button class="stop" onclick="control('stop')">■ STOP</button>
+</div>
+<div id="msg"></div>
+<div id="cards"></div>
+<div class="settings"><h2>Tambah Akun</h2>
+<div class="grid">
+<label>Username IG (tanpa @)<input id="t_user" autocomplete="off">
+</label>
+<label>Password IG<input id="t_pass" type="password"
+autocomplete="new-password"></label>
+</div>
+<label style="margin-top:10px">Kunci TOTP 2FA (kode rahasia
+authenticator, bukan 6 digit; kosongkan kalau tanpa 2FA)
+<input id="t_totp" autocomplete="off"></label>
+<label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
+door/token/kd; boleh kosong, pasang belakangan)
+<textarea id="t_cookie"></textarea></label>
+<p class="warn">Password &amp; kunci TOTP hanya dipakai buat login
+saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit
+(nunggu kode TOTP segar). Jangan login beruntun cepat.</p>
+<button class="save" id="t_btn" onclick="tambahAkun()"
+style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
+</div>
+<div class="settings"><h2>Backup Semua Akun</h2>
+<p class="warn">File export isinya akses login SEMUA akun.
+Jangan dikirim ke siapa pun.</p>
+<button class="save" onclick="exportAkun()">EXPORT SEMUA AKUN
+(download file)</button>
+<label style="margin-top:12px">Import file backup (dari aplikasi
+Panel Tugas / VPS lain)<input id="imp_file" type="file"
+accept=".json,application/json"></label>
+<button class="save" onclick="importAkun()">IMPORT FILE ITU</button>
+</div>
+<div class="settings"><h2>Kejadian terakhir</h2>
+<div id="events"><div class="ev">Belum ada kejadian.</div></div></div>
+<div class="settings"><h2>Setting</h2><div class="grid">
+<label>Paralel akun<input id="s_paralel" type="number" min="1" max="50">
+</label>
+<label>Batas per jam<input id="s_max_jam" type="number" min="1"></label>
+<label>Batas per hari<input id="s_max_hari" type="number" min="1">
+</label>
+<label>Jeda antar tugas (menit)<input id="s_jeda_menit" type="number"
+min="1"></label>
+</div><button class="save" onclick="saveSettings()">SIMPAN SETTING
+</button></div>
+</div><script>
+const CSRF="__CSRF__";
+const COLORS=["#4f7ddf","#2ea86b","#c94f7c","#7c5cd6","#d98a2b",
+"#2b9fd9","#d94f4f","#5c8a2b"];
+function color(n){let h=0;for(const c of n)h=(h*31+c.charCodeAt(0))>>>0;
+return COLORS[h%COLORS.length]}
+function esc(s){return String(s??"").replace(/[&<>"']/g,
+c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+let settingsLoaded=false;
+async function refresh(){
+ try{
+  const r=await fetch("/api/status");
+  if(r.status===401){location.href="/login";return}
+  const d=await r.json();
+  const aktif=document.getElementById("aktif");
+  aktif.textContent=d.running?"● AKTIF":"BERHENTI";
+  aktif.className="pill"+(d.running?"":" off");
+  document.getElementById("sub").textContent=
+   "Total balance $"+d.total_balance.toFixed(4)+" • follow + like";
+  if(!settingsLoaded){settingsLoaded=true;
+   for(const k of["paralel","max_jam","max_hari","jeda_menit"])
+    document.getElementById("s_"+k).value=d.settings[k];}
+  const box=document.getElementById("cards");
+  if(!d.accounts.length){box.innerHTML=
+   '<div class="empty">Belum ada akun. Isi form Tambah Akun di bawah.</div>';
+  }else
+  box.innerHTML=d.accounts.map(a=>{
+   const pct=a.max_hari?Math.min(100,a.tugas/a.max_hari*100):0;
+   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
+   const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
+   const active=["follow","like","kerja","login"].includes(a.status);
+   return `<div class="card${active?" active":""}">
+    <div class="row"><div class="avatar"
+     style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
+     </div><div class="name">${esc(a.nama)}</div>
+     <span class="st ${esc(a.status)}">${esc(a.status)}</span></div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="prog">${a.tugas}/${a.max_hari}</div>
+    <div class="meta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"}
+     ${jeda} • ${bal}</div>
+    <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
+    ${a.info?`<div class="info">${esc(a.info)}</div>`:""}
+    <div class="cardbtns">
+     <button onclick="pasangCookie('${esc(a.nama)}')">
+      Pasang/Ganti Cookie</button>
+     <button class="del" onclick="hapusAkun('${esc(a.nama)}')">
+      Hapus Akun</button>
+    </div>
+   </div>`}).join("");
+  const ev=document.getElementById("events");
+  ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{
+   const t=new Date(e.time*1000).toLocaleTimeString("id-ID");
+   return `<div class="ev"><b>${t}</b> ${esc(e.text)}</div>`}).join("")
+   :'<div class="ev">Belum ada kejadian.</div>';
+ }catch(e){}
+}
+async function post(path,body){
+ const r=await fetch(path,{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({...body,csrf:CSRF})});
+ const d=await r.json().catch(()=>({}));
+ document.getElementById("msg").textContent=d.message||"";
+ refresh();
+}
+function control(action){post("/api/control",{action})}
+function saveSettings(){
+ const body={};
+ for(const k of["paralel","max_jam","max_hari","jeda_menit"])
+  body[k]=parseInt(document.getElementById("s_"+k).value,10);
+ post("/api/settings",body);
+}
+async function tambahAkun(){
+ const btn=document.getElementById("t_btn");
+ btn.disabled=true;btn.textContent="LOGIN... tunggu";
+ const body={username:document.getElementById("t_user").value.trim(),
+  password:document.getElementById("t_pass").value,
+  totp:document.getElementById("t_totp").value.trim(),
+  cookie:document.getElementById("t_cookie").value.trim()};
+ document.getElementById("t_pass").value="";
+ document.getElementById("t_totp").value="";
+ await post("/api/tambah",body);
+ btn.disabled=false;btn.textContent="LOGIN + TAMBAH AKUN";
+}
+function pasangCookie(nama){
+ const c=prompt("Tempel cookie layanan buat "+nama+
+  " (JSON cookie-editor door/token/kd):");
+ if(c)post("/api/cookie",{username:nama,cookie:c});
+}
+function hapusAkun(nama){
+ if(confirm("Hapus akun "+nama+" permanen?"))
+  post("/api/hapus",{username:nama});
+}
+async function exportAkun(){
+ const r=await fetch("/api/export",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({csrf:CSRF})});
+ if(!r.ok){document.getElementById("msg").textContent=
+  "Export gagal ("+r.status+")";return}
+ const blob=await r.blob();
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(blob);a.download="panel-tugas-backup.json";
+ a.click();URL.revokeObjectURL(a.href);
+ document.getElementById("msg").textContent=
+  "Export terdownload. File itu akses login semua akun, simpan aman.";
+}
+async function importAkun(){
+ const f=document.getElementById("imp_file").files[0];
+ if(!f){document.getElementById("msg").textContent=
+  "Pilih file backup dulu.";return}
+ post("/api/import",{text:await f.text()});
+}
+refresh();setInterval(refresh,1000);
+</script></body></html>"""
+
+
+def make_handler(engine, password):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        # -- helpers --
+        def _send(self, code, body, ctype="text/html; charset=utf-8",
+                  headers=None):
+            data = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json(self, code, obj, headers=None):
+            self._send(code, json.dumps(obj), "application/json", headers)
+
+        def _session(self):
+            cookie = self.headers.get("Cookie") or ""
+            for part in cookie.split(";"):
+                part = part.strip()
+                if part.startswith("panel_session="):
+                    token = part.split("=", 1)[1]
+                    with SESSION_LOCK:
+                        s = SESSIONS.get(token)
+                        if s and time.time() - s["created"] < SESSION_TTL:
+                            return token, s
+                        SESSIONS.pop(token, None)
+            return None, None
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(n) if n else b""
+
+        # -- routes --
+        def do_GET(self):
+            path = urlparse(self.path).path
+            token, sess = self._session()
+            if path == "/login":
+                if sess:
+                    self._send(302, "", headers={"Location": "/"})
+                else:
+                    self._send(200, LOGIN_HTML.replace("__ERR__", ""))
+            elif path == "/":
+                if not sess:
+                    self._send(302, "", headers={"Location": "/login"})
+                else:
+                    self._send(200, DASH_HTML.replace(
+                        "__CSRF__", sess["csrf"]))
+            elif path == "/api/status":
+                if not sess:
+                    self._json(401, {"error": "login dulu"})
+                else:
+                    self._json(200, status_dict(engine))
+            elif path == "/logout":
+                with SESSION_LOCK:
+                    SESSIONS.pop(token, None)
+                self._send(302, "", headers={
+                    "Location": "/login",
+                    "Set-Cookie": "panel_session=; Path=/; Max-Age=0; "
+                                  "HttpOnly; SameSite=Lax"})
+            else:
+                self._json(404, {"error": "tidak ada"})
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            raw = self._body()
+            if path == "/login":
+                form = parse_qs(raw.decode("utf-8", "ignore"))
+                given = (form.get("password") or [""])[0]
+                if hmac.compare_digest(given, password):
+                    token = secrets.token_urlsafe(32)
+                    with SESSION_LOCK:
+                        SESSIONS[token] = {
+                            "csrf": secrets.token_urlsafe(24),
+                            "created": time.time()}
+                    self._send(302, "", headers={
+                        "Location": "/",
+                        "Set-Cookie": f"panel_session={token}; Path=/; "
+                                      "HttpOnly; SameSite=Lax"})
+                else:
+                    time.sleep(1)      # slow down password guessing
+                    self._send(401, LOGIN_HTML.replace(
+                        "__ERR__",
+                        '<p class="err">Password salah.</p>'))
+                return
+            token, sess = self._session()
+            if not sess:
+                self._json(401, {"error": "login dulu"})
+                return
+            try:
+                body = json.loads(raw or b"{}")
+            except Exception:
+                body = {}
+            if not hmac.compare_digest(str(body.get("csrf") or ""),
+                                       sess["csrf"]):
+                self._json(403, {"error": "csrf tidak cocok"})
+                return
+            if path == "/api/control":
+                action = body.get("action")
+                if action == "jalan":
+                    msg = engine.start()
+                elif action == "stop":
+                    msg = engine.stop()
+                elif action == "cek":
+                    msg = engine.cek()
+                else:
+                    self._json(400, {"error": "aksi tidak dikenal"})
+                    return
+                self._json(200, {"message": msg})
+            elif path == "/api/settings":
+                store = engine.store
+                limits = {"paralel": (1, 50), "max_jam": (1, 1000),
+                          "max_hari": (1, 10000), "jeda_menit": (1, 1440)}
+                for k, (lo, hi) in limits.items():
+                    v = body.get(k)
+                    if isinstance(v, int) and lo <= v <= hi:
+                        store.settings[k] = v
+                store.save()
+                self._json(200, {"message":
+                                 "Setting disimpan. Paralel berlaku "
+                                 "penuh saat JALANKAN berikutnya."})
+            elif path == "/api/tambah":
+                self._json(200, {"message": tambah_akun(engine, body)})
+            elif path == "/api/cookie":
+                a = engine.store.find(body.get("username") or "")
+                if a is None:
+                    self._json(200, {"message": "Akun tidak ada."})
+                else:
+                    hasil = engine.pasang_cookie(
+                        a, body.get("cookie") or "")
+                    record_event(hasil)
+                    self._json(200, {"message": hasil})
+            elif path == "/api/hapus":
+                a = engine.store.find(body.get("username") or "")
+                if a is None:
+                    self._json(200, {"message": "Akun tidak ada."})
+                else:
+                    engine.store.accounts.remove(a)
+                    engine.store.save()
+                    record_event(f"Akun {a['nama']} dihapus dari "
+                                 "dashboard.")
+                    self._json(200, {"message":
+                                     f"Akun {a['nama']} dihapus."})
+            elif path == "/api/export":
+                data = engine.store.export_json().encode()
+                record_event("Export semua akun dari dashboard.")
+                self._send(200, data, "application/json", {
+                    "Content-Disposition":
+                        'attachment; filename="panel-tugas-backup.json"'})
+            elif path == "/api/import":
+                try:
+                    baru, ganti = engine.store.import_json(
+                        body.get("text") or "")
+                    msg = (f"Import OK: {baru} akun baru, {ganti} "
+                           "akun diganti. Tekan JALANKAN buat mulai.")
+                except Exception as e:
+                    msg = f"Import GAGAL: {e}"
+                record_event(msg)
+                self._json(200, {"message": msg})
+            else:
+                self._json(404, {"error": "tidak ada"})
+
+    return Handler
+
+
+def tambah_akun(engine, body):
+    """Same login+pair flow as Telegram /tambah. Password/TOTP are
+    used in memory only, never stored or logged."""
+    username = (body.get("username") or "").strip().lstrip("@")
+    password = body.get("password") or ""
+    totp = (body.get("totp") or "").replace(" ", "")
+    cookie = (body.get("cookie") or "").strip()
+    if not username or not password:
+        return "Username dan password wajib diisi."
+    store = engine.store
+    a = store.find(username)
+    if a is None:
+        a = eng.normalize_account({"nama": username})
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+        store.accounts.append(a)
+    out = ig.login_account(username, password, totp, a)
+    password = totp = ""
+    if not out.get("ok"):
+        msg = ("Login GAGAL: " + str(out.get("error"))[:300]
+               + " Coba lagi, jangan login beruntun cepat.")
+        record_event(f"[{username}] {msg}")
+        return msg
+    a["settings"] = out.get("settings") or a["settings"]
+    a["sessionid"] = out.get("sessionid") or a["sessionid"]
+    a["ds_user_id"] = out.get("ds_user_id") or a["ds_user_id"]
+    a["csrftoken"] = out.get("csrftoken") or a.get("csrftoken", "")
+    a["auth_token"] = out.get("auth_token") or a.get("auth_token", "")
+    a["mid"] = out.get("mid") or a.get("mid", "")
+    a["sesi_mati"] = False
+    store.save()
+    if cookie:
+        hasil = engine.pasang_cookie(a, cookie)
+        msg = f"Login OK. {hasil}"
+    elif eng.account_state(a) == "LENGKAP":
+        msg = f"Login OK, {a['nama']} sudah LENGKAP. Tekan JALANKAN."
+    else:
+        msg = (f"Login OK, {a['nama']} BELUM COOKIE. Tekan tombol "
+               "Pasang/Ganti Cookie di kartunya.")
+    record_event(msg)
+    return msg
+
+
+def start_from_env(engine):
+    """Start dashboard thread if DASHBOARD_PASSWORD is filled in."""
+    password = os.environ.get("DASHBOARD_PASSWORD", "").strip()
+    if not password or "ISI_" in password:
+        print("Dashboard web OFF: DASHBOARD_PASSWORD belum diisi di "
+              ".env (isi password kuat buat menyalakan).")
+        return None
+    try:
+        port = int(os.environ.get("DASHBOARD_PORT", "18081"))
+    except ValueError:
+        port = 18081
+    server = ThreadingHTTPServer(("0.0.0.0", port),
+                                 make_handler(engine, password))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Dashboard web jalan di port {port} "
+          f"(http://IP-VPS:{port})")
+    return server

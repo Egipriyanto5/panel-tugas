@@ -1,0 +1,12 @@
+[Unit]
+Description=Panel Tugas Telegram bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/panel-tugas
+ExecStart=/opt/panel-tugas/venv/bin/python bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

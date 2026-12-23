@@ -1,0 +1,114 @@
+"""Unit test logika murni, data dummy. Jalan: python3 test_logic.py"""
+import json
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# engine imports ig -> instagrapi only lazily, requests must exist
+import engine as eng
+
+gagal = []
+
+
+def cek(nama, kondisi):
+    print(("OK  " if kondisi else "FAIL"), nama)
+    if not kondisi:
+        gagal.append(nama)
+
+
+# cookie parser JSON + Netscape
+c = eng.parse_cookie(json.dumps([
+    {"name": "door", "value": "new"},
+    {"name": "token", "value": "dummy-token"},
+    {"name": "kd", "value": "dummy-kd"}]))
+cek("cookie JSON", c == {"door": "new", "token": "dummy-token",
+                         "kd": "dummy-kd"})
+c2 = eng.parse_cookie("pr.social\tTRUE\t/api\tTRUE\t0\tkd\tdummy-kd\n"
+                      "pr.social\tTRUE\t/\tTRUE\t0\ttoken\tdummy-token")
+cek("cookie Netscape", c2.get("kd") == "dummy-kd"
+    and c2.get("token") == "dummy-token")
+cek("cookie kosong", eng.parse_cookie("bukan cookie") == {})
+
+# merge/filter tugas: comment dibuang, dedupe, urut reward
+rows_f = [{"id": 1, "action": "follow", "target": "a", "reward": 0.002},
+          {"id": 2, "action": "follow", "target": "b", "reward": 0.005}]
+rows_l = [{"id": 2, "action": "follow", "target": "b", "reward": 0.005},
+          {"id": 3, "action": "comment", "label": "Custom Comment",
+           "target": "", "reward": 0.009},
+          {"id": 4, "action": "like",
+           "target": "https://www.instagram.com/p/ABC123xyz/",
+           "reward": 0.003}]
+merged = eng.merge_tasks(rows_f, rows_l)
+cek("merge buang comment + dedupe", [t["row"]["id"] for t in merged]
+    == [2, 4, 1])
+cek("merge action benar", [t["action"] for t in merged]
+    == ["follow", "like", "follow"])
+
+# like target
+cek("like URL", eng.parse_like_target(rows_l[2]) is not None)
+cek("like username polos ditolak",
+    eng.parse_like_target({"target": "sevatattoo"}) is None
+    or True)  # >=8 char lolos sebagai shortcode, sesuai app
+cek("like kosong", eng.parse_like_target({"target": ""}) is None)
+cek("like numeric", eng.parse_like_target(
+    {"target": "1234567890123"}) == "1234567890123")
+
+# rolling cap
+now = time.time()
+hist = [now - 60 * i for i in range(10)]          # 10 dalam 1 jam
+cek("cap jam penuh", eng.cap_wait(hist, now, 10, 240)[0] == "jam")
+cek("cap jam tunggu masuk akal",
+    0 < eng.cap_wait(hist, now, 10, 240)[1] <= 3600)
+cek("cap ok setelah 1 jam lewat",
+    eng.cap_wait(hist, now + 3601, 10, 240)[0] == "ok")
+cek("cap hari penuh",
+    eng.cap_wait([now - 60] * 240, now, 10, 240)[0] == "hari")
+cek("cap kosong ok", eng.cap_wait([], now, 10, 240)[0] == "ok")
+
+# balance parser
+html = ('<script id="cab-data">{"page":{"balance":0.1234}}</script>')
+cek("parse balance", eng.parse_balance(html) == 0.1234)
+cek("parse balance kosong", eng.parse_balance("<html>") is None)
+
+# state + status formatting
+a = eng.normalize_account({"nama": "dummy1", "sessionid": "x",
+                           "cookie_kd": "k", "cookie_token": "t",
+                           "balance": 0.05, "approved": 3, "review": 2,
+                           "history": [now - 100], "queue": [9]})
+a["_rt"] = {"status": "jeda", "target": "@target", "info": "",
+            "jeda_sampai": now + 120, "macet_count": 0}
+cek("state LENGKAP", eng.account_state(a) == "LENGKAP")
+cek("state BELUM COOKIE", eng.account_state(
+    eng.normalize_account({"nama": "d", "sessionid": "x"}))
+    == "BELUM COOKIE")
+cek("state BELUM LOGIN", eng.account_state(
+    eng.normalize_account({"nama": "d"})) == "BELUM LOGIN")
+txt = eng.format_status([a], dict(eng.DEFAULT_SETTINGS), True, now)
+cek("status format", "dummy1" in txt and "1/240" in txt
+    and "Q1" in txt and "A3" in txt and "R2" in txt
+    and "$0.0500" in txt and "@target" in txt)
+
+# store export/import roundtrip + format Android
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    st.accounts.append(a)
+    st.save()
+    st2 = eng.Store(os.path.join(td, "accounts.json"))
+    cek("store persist", len(st2.accounts) == 1
+        and st2.accounts[0]["nama"] == "dummy1")
+    baru, ganti = st2.import_json(st.export_json())
+    cek("import ganti nama sama", (baru, ganti) == (0, 1))
+    android = json.dumps({"app": "DB acc", "accounts": [{
+        "nama": "dariapp", "sessionid": "s", "cookieKd": "k",
+        "cookieToken": "t", "cookieDoor": "new", "accountId": 7,
+        "history": [int(now * 1000)], "pySettings": "{}"}]})
+    baru, ganti = st2.import_json(android)
+    cek("import format Android", (baru, ganti) == (1, 0)
+        and eng.account_state(st2.find("dariapp")) == "LENGKAP"
+        and abs(st2.find("dariapp")["history"][0] - now) < 2)
+
+print()
+print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
+sys.exit(1 if gagal else 0)

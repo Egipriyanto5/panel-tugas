@@ -1,0 +1,10 @@
+services:
+  panel:
+    build: .
+    container_name: panel-tugas
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${DASHBOARD_PORT:-18081}:${DASHBOARD_PORT:-18081}"
