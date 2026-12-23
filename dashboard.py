@@ -323,11 +323,11 @@ body{padding-bottom:110px}
 <div class="saldolabel">TOTAL SALDO</div><div class="totalrow" style="margin-top:4px"><div class="totalbal" id="totalbal">$0.0000</div></div>
 <p class="sub" id="sub">memuat…</p>
 <div class="stats">
-<div class="stat mint"><b><i class="dotc" style="background:#2EE6A8"></i> id="st_aktif">0</b><span>AKTIF</span></div>
-<div class="stat amber"><b><i class="dotc" style="background:#FFC24B"></i> id="st_jeda">0</b><span>JEDA</span></div>
-<div class="stat red"><b><i class="dotc" style="background:#FF7A7A"></i> id="st_stop">0</b><span>STOP</span></div>
-<div class="stat blue"><b><i class="dotc" style="background:#5EB1F2"></i> id="st_macet">0</b><span>MACET</span></div>
-<div class="stat gold"><b><i class="dotc" style="background:#37C8E6"></i> id="st_wd">0</b><span>SIAP WD</span></div>
+<div class="stat mint"><b><i class="dotc" style="background:#2EE6A8"></i><span id="st_aktif">0</span></b><span>AKTIF</span></div>
+<div class="stat amber"><b><i class="dotc" style="background:#FFC24B"></i><span id="st_jeda">0</span></b><span>JEDA</span></div>
+<div class="stat red"><b><i class="dotc" style="background:#FF7A7A"></i><span id="st_stop">0</span></b><span>STOP</span></div>
+<div class="stat blue"><b><i class="dotc" style="background:#5EB1F2"></i><span id="st_macet">0</span></b><span>MACET</span></div>
+<div class="stat gold"><b><i class="dotc" style="background:#37C8E6"></i><span id="st_wd">0</span></b><span>SIAP WD</span></div>
 </div></div>
 <div class="controls">
 <button class="jalan" onclick="control('jalan')">▶ JALANKAN SEMUA</button>

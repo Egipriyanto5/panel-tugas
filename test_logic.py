@@ -821,6 +821,10 @@ cek("UI tab + list ringkas + cari/filter + expand",
     and ".tabs{" not in dash.LOGIN_HTML
     and "repeat(3,1fr)" not in dash.DASH_HTML
     and "repeat(2,1fr)" not in dash.DASH_HTML)
+cek("stats id span valid, tidak ada teks literal id=",
+    all(f'<span id="st_{k}">0</span>' in dash.DASH_HTML
+        for k in ["aktif","jeda","stop","macet","wd"])
+    and '</i> id="st_' not in dash.DASH_HTML)
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)
