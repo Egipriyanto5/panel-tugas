@@ -214,13 +214,14 @@ def format_status(accounts, settings, running, now=None):
         bal = a.get("balance")
         bal_s = f"${bal:.4f}" if bal is not None and bal >= 0 else "$-"
         lines.append(
-            f"{a['nama']} [{rt.get('status', account_state(a))}] "
+            f"{a['nama']} [{rt.get('status', account_state(a))}"
+            f"{'' if a.get('enabled', True) else ' - dimatikan'}] "
             f"{tugas}/{settings['max_hari']} Q{len(a.get('queue', []))} "
             f"A{a.get('approved', -1) if a.get('approved', -1) >= 0 else '-'} "
             f"R{a.get('review', -1) if a.get('review', -1) >= 0 else '-'}"
             f"{jeda} {bal_s} -> {rt.get('target', '-')}")
         if rt.get("info") and rt.get("status") in (
-                "macet", "STOP", "SESI MATI", "ERROR"):
+                "macet", "STOP", "SESI MATI", "ERROR", "dimatikan"):
             lines.append(f"  ! {rt['info'][:160]}")
     if not accounts:
         lines.append("(belum ada akun, /tambah buat mulai)")
@@ -242,7 +243,9 @@ class Store:
             except Exception:
                 pass
         for a in self.data["accounts"]:
-            a["_rt"] = {"status": "antri", "target": "-", "info": "",
+            a.setdefault("enabled", True)
+            a["_rt"] = {"status": "antri" if a["enabled"] else "dimatikan",
+                        "target": "-", "info": "",
                         "jeda_sampai": 0, "macet_count": 0}
 
     @property
@@ -337,6 +340,8 @@ def normalize_account(row):
         "approved": row.get("approved", -1),
         "review": row.get("review", -1),
         "sesi_mati": bool(row.get("sesi_mati") or row.get("sesiMati")),
+        # Per-account on/off. Missing (old data/Android export) = on.
+        "enabled": row.get("enabled", True) is not False,
     }
     if not a["settings"] and row.get("pySettings"):
         try:
@@ -359,8 +364,10 @@ class Engine:
         self.notify = notify          # callable(text) -> admin telegram
         self.running = False
         self.stop_flag = threading.Event()
-        self.aktif = set()
-        self.lock = threading.Lock()
+        self.aktif = {}          # nama -> run generation of its worker
+        self.stop_akun = {}      # nama -> Event, per-account stop
+        self.generation = 0      # bumped on global stop / fresh start
+        self.lock = threading.RLock()
         self.sem = threading.Semaphore(store.settings["paralel"])
         self.rnd = random.Random()
 
@@ -482,8 +489,30 @@ class Engine:
             return f"GAGAL cookie ditolak: {e}"
 
     # worker
-    def _sleep(self, sec):
-        return not self.stop_flag.wait(max(0, sec))
+    def _stop_event(self, nama):
+        with self.lock:
+            return self.stop_akun.setdefault(nama, threading.Event())
+
+    def _berhenti(self, a, gen):
+        """True when this worker must stop: global stop (generation
+        moved on), per-account stop, or account switched off."""
+        return (gen != self.generation
+                or self._stop_event(a["nama"]).is_set()
+                or not a.get("enabled", True))
+
+    def _sleep(self, sec, a=None, gen=None):
+        """Interruptible sleep. False = stop requested meanwhile."""
+        akhir = time.time() + max(0, sec)
+        while True:
+            sisa = akhir - time.time()
+            if sisa <= 0:
+                return True
+            if a is not None and self._berhenti(a, gen):
+                return False
+            if a is None and self.stop_flag.wait(min(0.5, sisa)):
+                return False
+            if a is not None:
+                time.sleep(min(0.5, sisa))
 
     def _ambil_rows(self, a, action):
         r = self._get(a, "/api/cabinet/tasks/list?sort=reward&p=1"
@@ -506,7 +535,7 @@ class Engine:
             raise gagal
         return merged
 
-    def _kerjakan(self, a, tugas, target):
+    def _kerjakan(self, a, tugas, target, gen=None):
         row, tid = tugas["row"], tugas["row"].get("id")
         try:
             r = self._post(a, f"/api/tasks/{tid}/start",
@@ -528,7 +557,7 @@ class Engine:
             if fr.get("status") != "ok":
                 a["_rt"]["info"] = fr.get("info", "")
                 return "macet"
-            if not self._sleep((r.get("submit_after_sec") or 5) + 2):
+            if not self._sleep((r.get("submit_after_sec") or 5) + 2, a, gen):
                 return "belum"
             for _ in range(r.get("attempts_max") or 5):
                 c = self._post(a, f"/api/tasks/{tid}/api-check")
@@ -536,20 +565,39 @@ class Engine:
                     return "ok"
                 if c.get("code") == "queued":
                     return "queued"
-                if not self._sleep((c.get("wait") or 3) + 2):
+                if not self._sleep((c.get("wait") or 3) + 2, a, gen):
                     return "belum"
             return "belum"
         except Exception as e:
             a["_rt"]["info"] = f"{type(e).__name__}: {e}"
             return "macet"
 
-    def _jalan(self, a):
+    def _jalan(self, a, gen):
         rt = a["_rt"]
-        with self.sem:
+        while not self.sem.acquire(timeout=0.5):
+            if self._berhenti(a, gen):
+                rt.update(status=self._status_berhenti(a, gen),
+                          jeda_sampai=0)
+                return
+        try:
+            self._jalan_isi(a, gen)
+        finally:
+            self.sem.release()
+
+    def _status_berhenti(self, a, gen):
+        if not a.get("enabled", True) or \
+                self._stop_event(a["nama"]).is_set():
+            return "dimatikan"
+        return "antri"
+
+    def _jalan_isi(self, a, gen):
+        rt = a["_rt"]
+        if True:
             jeda = 5 + self.rnd.randint(0, 15)
             rt.update(status="jeda", jeda_sampai=time.time() + jeda)
-            if not self._sleep(jeda):
-                rt.update(status="antri", jeda_sampai=0)
+            if not self._sleep(jeda, a, gen):
+                rt.update(status=self._status_berhenti(a, gen),
+                          jeda_sampai=0)
                 return
             rt.update(status="login", jeda_sampai=0)
             sesi = ig.check_account(a)
@@ -572,7 +620,7 @@ class Engine:
             self.store.save()
             self.show_profile(a)
             s = self.store.settings
-            while not self.stop_flag.is_set():
+            while not self._berhenti(a, gen):
                 state, wait = cap_wait(a["history"], time.time(),
                                        s["max_jam"], s["max_hari"])
                 if state == "hari":
@@ -580,7 +628,7 @@ class Engine:
                 if state == "jam":
                     rt.update(status="cap jam",
                               jeda_sampai=time.time() + wait)
-                    if not self._sleep(min(30, wait)):
+                    if not self._sleep(min(30, wait), a, gen):
                         break
                     continue
                 try:
@@ -590,12 +638,12 @@ class Engine:
                 except Exception as e:
                     rt.update(status="jeda", info=str(e)[:160],
                               jeda_sampai=time.time() + 60)
-                    if not self._sleep(60):
+                    if not self._sleep(60, a, gen):
                         break
                     continue
                 progres = False
                 for tugas in tasks:
-                    if self.stop_flag.is_set():
+                    if self._berhenti(a, gen):
                         break
                     state, _ = cap_wait(a["history"], time.time(),
                                         s["max_jam"], s["max_hari"])
@@ -614,7 +662,7 @@ class Engine:
                             continue
                     rt.update(status=tugas["action"], target=target,
                               jeda_sampai=0)
-                    hasil = self._kerjakan(a, tugas, target)
+                    hasil = self._kerjakan(a, tugas, target, gen)
                     if hasil == "penuh":
                         rt["status"] = "penuh"
                         continue
@@ -632,7 +680,7 @@ class Engine:
                             self.notify(
                                 f"[{a['nama']}] macet {rt['macet_count']}x: "
                                 f"{rt['info'][:160]}")
-                        self._sleep(60)
+                        self._sleep(60, a, gen)
                         break
                     rt["macet_count"] = 0
                     if hasil == "queued":
@@ -644,65 +692,158 @@ class Engine:
                     rt["status"] = hasil
                     self.store.save()
                     self.show_profile(a)
-                    if not self.stop_flag.is_set():
+                    if not self._berhenti(a, gen):
                         d = max(30, s["jeda_menit"] * 60
                                 + self.rnd.randint(-30, 30))
                         rt.update(status="jeda",
                                   jeda_sampai=time.time() + d)
-                        self._sleep(d)
+                        self._sleep(d, a, gen)
                     break
-                if not progres and not self.stop_flag.is_set():
+                if not progres and not self._berhenti(a, gen):
                     rt.update(status="nunggu",
                               jeda_sampai=time.time() + 60)
-                    self._sleep(60)
+                    self._sleep(60, a, gen)
             self.store.save()
-            if not self.stop_flag.is_set():
+            if self._berhenti(a, gen):
+                rt.update(status=self._status_berhenti(a, gen),
+                          target="-", jeda_sampai=0)
+            else:
                 rt.update(status="SELESAI", target="-", jeda_sampai=0)
                 self.show_profile(a)
-            else:
-                rt.update(status="antri", jeda_sampai=0)
 
     # control
+    def _submit(self, a):
+        """Start one worker. Caller holds lock, running=True."""
+        self._stop_event(a["nama"]).clear()
+        gen = self.generation
+        self.aktif[a["nama"]] = gen
+        a["_rt"].update(status="antri", jeda_sampai=0)
+        threading.Thread(target=self._worker, args=(a, gen),
+                         daemon=True).start()
+
     def start(self):
+        """Global JALANKAN: only enabled LENGKAP accounts.
+        Disabled (dimatikan manual) accounts stay off."""
         with self.lock:
+            if not self.running:
+                self.generation += 1     # invalidate lingering workers
+                self.sem = threading.Semaphore(
+                    max(1, self.store.settings["paralel"]))
             siap = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
-                    and a["nama"] not in self.aktif]
+                    and a.get("enabled", True)
+                    and self.aktif.get(a["nama"]) != self.generation]
+            mati = [a for a in self.store.accounts
+                    if account_state(a) == "LENGKAP"
+                    and not a.get("enabled", True)]
             if not self.running and not siap:
+                if mati:
+                    return ("Semua akun LENGKAP lagi dimatikan manual. "
+                            "Tekan JALANKAN AKUN di kartunya buat "
+                            "menyalakan lagi.")
                 return "Tidak ada akun LENGKAP. /tambah lalu pasang cookie."
             self.stop_flag.clear()
             self.running = True
             self.store.settings["was_running"] = True
             self.store.save()
-            self.sem = threading.Semaphore(
-                max(1, self.store.settings["paralel"]))
             for a in siap:
-                self.aktif.add(a["nama"])
-                a["_rt"]["status"] = "antri"
-                threading.Thread(target=self._worker, args=(a,),
-                                 daemon=True).start()
-            return (f"{len(siap)} akun mulai jalan (paralel "
-                    f"{self.store.settings['paralel']})")
+                self._submit(a)
+            msg = (f"{len(siap)} akun mulai jalan (paralel "
+                   f"{self.store.settings['paralel']})")
+            if mati:
+                msg += (f". {len(mati)} akun dimatikan manual tetap "
+                        "berhenti.")
+            return msg
 
-    def _worker(self, a):
+    def start_account(self, nama):
+        """Per-account JALANKAN AKUN: switch on + run just this one.
+        Also the retry path for STOP/action-block accounts: clears
+        the STOP state so it tries again. Other accounts untouched;
+        if global is stopped, engine starts with only this account."""
+        with self.lock:
+            a = self.store.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            state = account_state(a)
+            if state != "LENGKAP":
+                return (f"{a['nama']} belum bisa jalan: {state}. "
+                        "Login/import sesi + pasang cookie dulu.")
+            a["enabled"] = True
+            rt = a["_rt"]
+            if rt.get("status") in ("STOP", "ERROR", "macet",
+                                    "dimatikan", "SESI MATI"):
+                rt.update(status="antri", info="", macet_count=0,
+                          jeda_sampai=0)
+            self.store.save()
+            if self.aktif.get(a["nama"]) == self.generation \
+                    and self.running:
+                # Worker still alive (maybe just switched off):
+                # clearing its stop flag lets it carry on.
+                self._stop_event(a["nama"]).clear()
+                if rt.get("status") == "dimatikan":
+                    rt["status"] = "antri"
+                return f"{a['nama']} sudah jalan."
+            if not self.running:
+                self.generation += 1
+                self.sem = threading.Semaphore(
+                    max(1, self.store.settings["paralel"]))
+                self.stop_flag.clear()
+                self.running = True
+                self.store.settings["was_running"] = True
+                self.store.save()
+                self._submit(a)
+                return (f"{a['nama']} mulai jalan. Akun lain tidak "
+                        "ikut jalan (tekan JALANKAN buat semua yang "
+                        "menyala).")
+            self._submit(a)
+            return f"{a['nama']} mulai jalan, akun lain tetap seperti semula."
+
+    def stop_account(self, nama):
+        """Per-account STOP AKUN: switch off + stop only this one,
+        gracefully after its current task. Others keep running.
+        Stays off across global JALANKAN until switched back on."""
+        with self.lock:
+            a = self.store.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            a["enabled"] = False
+            self._stop_event(a["nama"]).set()
+            a["_rt"].update(status="dimatikan", target="-",
+                            jeda_sampai=0)
+            self.store.save()
+            jalan = a["nama"] in self.aktif
+            if not self.aktif:
+                self.running = False
+            return (f"{a['nama']} dimatikan"
+                    + (" setelah tugas berjalannya selesai."
+                       if jalan else ".")
+                    + " Akun lain tetap jalan.")
+
+    def _worker(self, a, gen):
         try:
-            self._jalan(a)
+            self._jalan(a, gen)
         except Exception as e:
             a["_rt"].update(status="ERROR",
                             info=f"{type(e).__name__}: {e}")
             self.notify(f"[{a['nama']}] ERROR {a['_rt']['info'][:160]}")
         finally:
             with self.lock:
-                self.aktif.discard(a["nama"])
+                if self.aktif.get(a["nama"]) == gen:
+                    del self.aktif[a["nama"]]
                 if not self.aktif:
                     self.running = False
 
     def stop(self):
-        self.stop_flag.set()
-        self.running = False
-        self.store.settings["was_running"] = False
-        self.store.save()
-        return "STOP. Akun berhenti setelah tugas berjalan selesai."
+        """Global STOP: all accounts stop. Per-account on/off
+        choices are kept, so JALANKAN later resumes enabled only."""
+        with self.lock:
+            self.generation += 1
+            self.stop_flag.set()
+            self.running = False
+            self.store.settings["was_running"] = False
+            self.store.save()
+        return ("STOP semua akun. Berhenti setelah tugas berjalan "
+                "selesai. Pilihan nyala/mati per akun tetap tersimpan.")
 
     def cek(self):
         def run():

@@ -132,6 +132,76 @@ with tempfile.TemporaryDirectory() as td:
         and eng.account_state(st2.find("dariapp")) == "LENGKAP"
         and abs(st2.find("dariapp")["history"][0] - now) < 2)
 
+# per-account on/off (enabled flag + engine submit filtering)
+cek("enabled default nyala", eng.normalize_account(
+    {"nama": "x"})["enabled"] is True)
+cek("enabled mati terbaca", eng.normalize_account(
+    {"nama": "x", "enabled": False})["enabled"] is False)
+
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "accounts.json")
+    st = eng.Store(path)
+    for nama, en in (("nyala1", True), ("mati1", False),
+                     ("blok1", True)):
+        acc = eng.normalize_account(
+            {"nama": nama, "sessionid": "s", "cookie_kd": "k",
+             "cookie_token": "t", "enabled": en})
+        acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                      "jeda_sampai": 0, "macet_count": 0}
+        st.accounts.append(acc)
+    st.find("blok1")["_rt"].update(status="STOP", info="FeedbackRequired")
+    st.save()
+    st2 = eng.Store(path)
+    cek("enabled persist + status dimatikan",
+        st2.find("mati1")["enabled"] is False
+        and st2.find("mati1")["_rt"]["status"] == "dimatikan"
+        and st2.find("nyala1")["enabled"] is True)
+    # akun lama tanpa field enabled = nyala
+    with open(path, "w") as f:
+        json.dump({"settings": {}, "accounts": [
+            {"nama": "lama", "sessionid": "s", "cookie_kd": "k",
+             "cookie_token": "t"}]}, f)
+    cek("akun lama default nyala",
+        eng.Store(path).find("lama")["enabled"] is True)
+
+    jalan = []
+    e = eng.Engine(st, lambda t: None)
+    e._jalan = lambda a, gen: jalan.append(a["nama"])
+    msg = e.start()
+    time.sleep(0.3)
+    cek("JALANKAN SEMUA hanya yang nyala",
+        sorted(jalan) == ["blok1", "nyala1"] and "dimatikan" in msg)
+    e.stop()
+    jalan.clear()
+    msg = e.start_account("mati1")
+    time.sleep(0.3)
+    cek("JALANKAN AKUN dari global berhenti: hanya dia",
+        jalan == ["mati1"] and st.find("mati1")["enabled"] is True)
+    e.stop()
+    msg = e.stop_account("nyala1")
+    cek("STOP AKUN persist mati",
+        st.find("nyala1")["enabled"] is False
+        and st.find("nyala1")["_rt"]["status"] == "dimatikan")
+    jalan.clear()
+    e.start()
+    time.sleep(0.3)
+    cek("yang dimatikan tetap berhenti saat JALANKAN SEMUA",
+        "nyala1" not in jalan and "mati1" in jalan)
+    e.stop()
+    # retry akun STOP/action-block
+    st.find("blok1")["_rt"].update(status="STOP",
+                                   info="FeedbackRequired")
+    jalan.clear()
+    msg = e.start_account("blok1")
+    time.sleep(0.3)
+    cek("COBA LAGI akun STOP jalan lagi, info bersih",
+        jalan == ["blok1"]
+        and st.find("blok1")["_rt"]["info"] == "")
+    e.stop()
+    cek("start akun tidak ada", "tidak ada" in e.start_account("zzz"))
+    cek("stop akun tidak ada", "tidak ada" in e.stop_account("zzz"))
+
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

@@ -13,7 +13,7 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import engine as eng
 import ig
@@ -45,10 +45,14 @@ def status_dict(engine):
             total += bal
         state = eng.account_state(a)
         status = rt.get("status") or "antri"
-        if state != "LENGKAP" and status == "antri":
+        enabled = a.get("enabled", True) is not False
+        if not enabled:
+            status = "dimatikan"
+        elif state != "LENGKAP" and status == "antri":
             status = state
         accounts.append({
             "nama": a["nama"],
+            "enabled": enabled,
             "status": status,
             "state": state,
             "tugas": len([t for t in a.get("history", [])
@@ -61,7 +65,8 @@ def status_dict(engine):
             "balance": bal if (bal is not None and bal >= 0) else None,
             "target": rt.get("target", "-"),
             "info": rt.get("info", "") if status in (
-                "macet", "STOP", "SESI MATI", "ERROR") else "",
+                "macet", "STOP", "SESI MATI", "ERROR",
+                "dimatikan") else "",
         })
     return {
         "running": bool(engine.running),
@@ -124,6 +129,10 @@ font-size:15px;font-weight:800;cursor:pointer}
 .card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
 padding:16px;margin:0 0 12px}
 .card.active{border-color:#14532d;background:#0d1f18}
+.card.off{opacity:.55}
+.st.dimatikan{color:#8B98A9}
+.cardbtns .on{background:#2EE6A8;color:#05231A}
+.cardbtns .offbtn{background:#2A1218;color:#FF5A5A}
 .row{display:flex;align-items:center;gap:12px}
 .avatar{width:52px;height:52px;border-radius:50%;flex:0 0 52px;
 display:flex;align-items:center;justify-content:center;font-size:22px;
@@ -169,9 +178,9 @@ border-bottom:1px solid #1E2A3A;word-break:break-word}
 </div>
 <p class="sub" id="sub">memuat…</p>
 <div class="controls">
-<button class="jalan" onclick="control('jalan')">▶ JALANKAN</button>
+<button class="jalan" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
 <button class="cek" onclick="control('cek')">CEK</button>
-<button class="stop" onclick="control('stop')">■ STOP</button>
+<button class="stop" onclick="control('stop')">■ STOP SEMUA</button>
 </div>
 <div id="msg"></div>
 <div id="cards"></div>
@@ -267,7 +276,7 @@ async function refresh(){
    const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
    const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
    const active=["follow","like","kerja","login"].includes(a.status);
-   return `<div class="card${active?" active":""}">
+   return `<div class="card${active?" active":""}${a.enabled?"":" off"}">
     <div class="row"><div class="avatar"
      style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
      </div><div class="name">${esc(a.nama)}</div>
@@ -279,6 +288,11 @@ async function refresh(){
     <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
     ${a.info?`<div class="info">${esc(a.info)}</div>`:""}
     <div class="cardbtns">
+     ${!a.enabled
+      ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ JALANKAN AKUN</button>`
+      :["STOP","ERROR","SELESAI"].includes(a.status)
+       ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ COBA LAGI</button>`
+       :`<button class="offbtn" onclick="akunControl('${esc(a.nama)}','stop')">■ STOP AKUN</button>`}
      <button onclick="pasangCookie('${esc(a.nama)}')">
       Pasang/Ganti Cookie</button>
      <button class="del" onclick="hapusAkun('${esc(a.nama)}')">
@@ -301,6 +315,9 @@ async function post(path,body){
  refresh();
 }
 function control(action){post("/api/control",{action})}
+function akunControl(nama,action){
+ post("/api/akun/"+encodeURIComponent(nama)+"/"+action,{});
+}
 function saveSettings(){
  const body={};
  for(const k of["paralel","max_jam","max_hari","jeda_menit"])
@@ -473,7 +490,20 @@ def make_handler(engine, password):
                                        sess["csrf"]):
                 self._json(403, {"error": "csrf tidak cocok"})
                 return
-            if path == "/api/control":
+            if path.startswith("/api/akun/"):
+                parts = path.split("/")
+                # /api/akun/<nama>/jalan|stop
+                if len(parts) != 5 or parts[4] not in ("jalan", "stop"):
+                    self._json(400, {"error": "aksi tidak dikenal"})
+                    return
+                nama = unquote(parts[3])
+                if parts[4] == "jalan":
+                    msg = engine.start_account(nama)
+                else:
+                    msg = engine.stop_account(nama)
+                record_event(msg)
+                self._json(200, {"message": msg})
+            elif path == "/api/control":
                 action = body.get("action")
                 if action == "jalan":
                     msg = engine.start()

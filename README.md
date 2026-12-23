@@ -130,9 +130,17 @@ Telegram diisi).
    sekalian. Tanpa login password. File session itu akses login,
    jangan dikirim ke siapa pun. Akun yang sama jangan dijalankan
    di HP dan VPS bersamaan.
-4. Tekan **JALANKAN**. Kartu akun bergerak real-time: status, jeda
-   hitung mundur, Q/A/R, balance.
-5. Tombol di tiap kartu: **Pasang/Ganti Cookie**, **Hapus Akun**.
+4. Tekan **JALANKAN SEMUA**. Kartu akun bergerak real-time: status,
+   jeda hitung mundur, Q/A/R, balance. **STOP SEMUA** menghentikan
+   semua akun.
+5. Tiap kartu akun punya tombol sendiri: **STOP AKUN** mematikan
+   akun itu saja (akun lain tetap jalan; misalnya akun yang kena
+   action block), **JALANKAN AKUN** menyalakan lagi akun itu saja.
+   Akun yang dimatikan manual tetap berhenti walau **JALANKAN
+   SEMUA** ditekan, sampai kamu nyalakan lagi dari kartunya.
+   Akun berstatus STOP (action block/suspend) punya tombol
+   **COBA LAGI** buat mencoba lagi setelah istirahat.
+   Tombol lain di kartu: **Pasang/Ganti Cookie**, **Hapus Akun**.
 6. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
    memasukkan file backup dari aplikasi HP / VPS lain.
 7. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,
