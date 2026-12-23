@@ -176,8 +176,9 @@ background:#263242;color:#F2F6FA;font-size:13px;font-weight:700}
 border-bottom:1px solid #1E2A3A;word-break:break-word}
 .ev b{color:#F2F6FA;font-weight:600}
 #cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
-align-items:start}
-#cards .card{margin:0;padding:12px;border-radius:14px;min-width:0}
+grid-auto-rows:1fr;align-items:stretch}
+#cards .card{margin:0;padding:12px;border-radius:14px;min-width:0;
+height:100%;display:flex;flex-direction:column}
 #cards .avatar{width:36px;height:36px;flex:0 0 36px;font-size:16px}
 #cards .row{gap:8px}
 #cards .name{font-size:13px}
@@ -185,7 +186,10 @@ align-items:start}
 #cards .bar{margin:9px 0 3px}
 #cards .prog{font-size:12px}
 #cards .meta,#cards .target,#cards .info{font-size:12px}
-#cards .cardbtns{flex-wrap:wrap;gap:6px}
+#cards .info{display:-webkit-box;-webkit-line-clamp:3;
+-webkit-box-orient:vertical;overflow:hidden;line-height:1.35}
+#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:auto;
+padding-top:10px}
 #cards .cardbtns button{flex:1 1 100%;padding:8px 4px;font-size:12px}
 @media(min-width:900px){
 #cards{grid-template-columns:repeat(3,1fr);gap:12px}
@@ -338,7 +342,7 @@ async function refresh(){
     <div class="meta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"}
      ${jeda} • ${bal}</div>
     <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
-    ${a.info?`<div class="info">${esc(a.info)}</div>`:""}
+    ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
     <div class="cardbtns">
      ${!a.enabled
       ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ JALANKAN AKUN</button>`
