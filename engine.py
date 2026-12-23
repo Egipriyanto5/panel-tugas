@@ -53,25 +53,39 @@ def _clean_field(s):
     return re.sub(r"\s+", "", str(s or ""))
 
 
-def sessid_for(nama):
-    d = hashlib.sha256((nama or "").lower().encode()).digest()
+def _salt(v):
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def sessid_for(nama, salt=0):
+    # salt 0 = legacy hash, so existing accounts keep their sticky
+    # IP. GANTI IP bumps the per-account salt -> new sessid -> new
+    # exit IP for that account only.
+    kunci = (nama or "").lower()
+    if _salt(salt):
+        kunci = f"{kunci}#{_salt(salt)}"
+    d = hashlib.sha256(kunci.encode()).digest()
     return d[:5].hex()
 
 
-def sticky_user(base_user, nama):
+def sticky_user(base_user, nama, salt=0):
     u = _clean_field(base_user)
     # Drop any sessid/sessttl the user pasted so we never stack two.
     u = re.sub(r"__sess(id|ttl)\.[^;_]*", "", u)
     u = re.sub(r";sess(id|ttl)\.[^;_]*", "", u)
-    sid = sessid_for(nama) if nama else "tes"
+    sid = sessid_for(nama, salt) if nama else "tes"
     if "__cr." in u:
         return f"{u};sessid.{sid};sessttl.60"
     return f"{u}__sessid.{sid};sessttl.60"
 
 
-def proxy_url(settings, nama=None):
+def proxy_url(settings, nama=None, salt=0):
     """Sticky proxy URL for one account, or None when off/incomplete.
-    nama=None -> sessid 'tes' (exit-IP test, never collides)."""
+    nama=None -> sessid 'tes' (exit-IP test, never collides).
+    salt = per-account proxy generation (GANTI IP bumps it)."""
     if not settings.get("proxy_on"):
         return None
     host = _clean_field(settings.get("proxy_host"))
@@ -83,7 +97,7 @@ def proxy_url(settings, nama=None):
         port = 0
     if not host or not user or not pw or not (0 < port < 65536):
         return None
-    return (f"http://{quote(sticky_user(user, nama), safe=';._-')}"
+    return (f"http://{quote(sticky_user(user, nama, salt), safe=';._-')}"
             f":{quote(pw, safe='')}@{host}:{port}")
 
 
@@ -323,6 +337,7 @@ class Store:
                 pass
         for a in self.data["accounts"]:
             a.setdefault("enabled", True)
+            a["proxy_salt"] = _salt(a.get("proxy_salt"))
             a["_rt"] = {"status": "antri" if a["enabled"] else "dimatikan",
                         "target": "-", "info": "",
                         "jeda_sampai": 0, "macet_count": 0}
@@ -429,6 +444,10 @@ def normalize_account(row):
         "sesi_mati": bool(row.get("sesi_mati") or row.get("sesiMati")),
         # Per-account on/off. Missing (old data/Android export) = on.
         "enabled": row.get("enabled", True) is not False,
+        # Proxy IP generation (GANTI IP). Missing/old export = 0,
+        # which keeps the legacy sticky IP. Export/import keep it.
+        "proxy_salt": _salt(row.get("proxy_salt")
+                             or row.get("proxySalt")),
     }
     if not a["settings"] and row.get("pySettings"):
         try:
@@ -455,6 +474,7 @@ class Engine:
         self.threads = {}        # nama -> worker Thread (alive guard)
         self.exec_locks = {}     # nama -> Lock around IG execution
         self.stop_akun = {}      # nama -> Event, per-account stop
+        self.restart_akun = set()  # nama pending GANTI IP restart
         self.generation = 0      # bumped on global stop / fresh start
         self.lock = threading.RLock()
         self.sem = threading.Semaphore(store.settings["paralel"])
@@ -464,7 +484,8 @@ class Engine:
         """Sticky residential proxy for this account's IG traffic,
         read fresh at each execution so a setting change applies on
         the next task/account start. pr.social stays direct."""
-        return proxy_url(self.store.settings, a["nama"])
+        return proxy_url(self.store.settings, a["nama"],
+                         a.get("proxy_salt", 0))
 
     # pr.social HTTP (always direct, never via proxy)
     def _headers(self, a, html=False):
@@ -745,6 +766,8 @@ class Engine:
             self.sem.release()
 
     def _status_berhenti(self, a, gen):
+        if a["nama"] in self.restart_akun:
+            return "antri"       # GANTI IP restart, bukan dimatikan
         if not a.get("enabled", True) or \
                 self._stop_event(a["nama"]).is_set():
             return "dimatikan"
@@ -1016,6 +1039,7 @@ class Engine:
             if a is None:
                 return "Akun tidak ada."
             a["enabled"] = False
+            self.restart_akun.discard(a["nama"])
             self._stop_event(a["nama"]).set()
             a["_rt"].update(status="dimatikan", target="-",
                             jeda_sampai=0)
@@ -1027,6 +1051,51 @@ class Engine:
                     + (" setelah tugas berjalannya selesai."
                        if jalan else ".")
                     + " Akun lain tetap jalan.")
+
+    def ganti_ip(self, nama):
+        """Per-account GANTI IP: bump this account's proxy salt so
+        its sticky sessid (and exit IP) changes; other accounts
+        keep theirs. Clears macet/info. If the account is enabled
+        and the engine is running, its worker is restarted so the
+        new IP applies immediately (a live worker stops gracefully
+        and _worker resubmits it)."""
+        with self.lock:
+            a = self.store.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            if not proxy_url(self.store.settings, a["nama"],
+                             a.get("proxy_salt", 0)):
+                return ("Proxy lagi mati / belum lengkap, IP tidak "
+                        "diganti. Nyalakan Proxy Instagram di Setting "
+                        "dulu, lalu tekan GANTI IP lagi.")
+            a["proxy_salt"] = _salt(a.get("proxy_salt")) + 1
+            rt = a["_rt"]
+            rt.update(info="", macet_count=0)
+            if rt.get("status") in ("macet", "ERROR"):
+                rt.update(status="antri", jeda_sampai=0)
+            self.store.save()
+            self.notify(f"[{a['nama']}] ganti IP proxy "
+                        f"(generasi {a['proxy_salt']}), akun lain "
+                        "tidak berubah.")
+            if not (self.running and a.get("enabled", True)
+                    and account_state(a) == "LENGKAP"):
+                return (f"IP proxy {a['nama']} diganti. Berlaku "
+                        "mulai akun ini dijalankan; akun lain "
+                        "tidak berubah.")
+            t = self.threads.get(a["nama"])
+            if t is not None and t.is_alive():
+                # Stop just this worker; _worker finally resubmits
+                # it because it is in restart_akun.
+                self.restart_akun.add(a["nama"])
+                self._stop_event(a["nama"]).set()
+                rt.update(status="antri", target="-", jeda_sampai=0)
+                return (f"IP proxy {a['nama']} diganti, akunnya "
+                        "di-restart biar IP baru langsung kepakai. "
+                        "Akun lain tetap jalan.")
+            self._submit(a)
+            return (f"IP proxy {a['nama']} diganti dan akunnya "
+                    "jalan lagi pakai IP baru. Akun lain tetap "
+                    "jalan.")
 
     def _worker(self, a, gen):
         try:
@@ -1042,9 +1111,13 @@ class Engine:
                 if self.threads.get(a["nama"]) is threading.current_thread():
                     del self.threads[a["nama"]]
                 # Lingering worker from an older generation finally
-                # exited while a newer run wants this account:
-                # submit it now instead of leaving it dead.
-                if self.running and gen != self.generation \
+                # exited while a newer run wants this account, or
+                # GANTI IP asked for a restart: submit it now
+                # instead of leaving it dead.
+                restart = a["nama"] in self.restart_akun
+                self.restart_akun.discard(a["nama"])
+                if self.running and (gen != self.generation
+                                     or restart) \
                         and a.get("enabled", True) \
                         and account_state(a) == "LENGKAP" \
                         and a["nama"] not in self.aktif:
@@ -1057,6 +1130,7 @@ class Engine:
         choices are kept, so JALANKAN later resumes enabled only."""
         with self.lock:
             self.generation += 1
+            self.restart_akun.clear()
             self.stop_flag.set()
             self.running = False
             self.store.settings["was_running"] = False

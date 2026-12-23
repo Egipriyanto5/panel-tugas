@@ -140,7 +140,10 @@ Telegram diisi).
    SEMUA** ditekan, sampai kamu nyalakan lagi dari kartunya.
    Akun berstatus STOP (action block/suspend) punya tombol
    **COBA LAGI** buat mencoba lagi setelah istirahat.
-   Tombol lain di kartu: **Pasang/Ganti Cookie**, **Hapus Akun**.
+   Tombol lain di kartu: **GANTI IP** (ganti IP proxy sticky akun
+   itu saja kalau IP-nya lagi jelek, mis. error koneksi berulang;
+   akun lain tidak berubah, akunnya di-restart biar IP baru
+   langsung kepakai), **Pasang/Ganti Cookie**, **Hapus Akun**.
 6. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
    memasukkan file backup dari aplikasi HP / VPS lain.
 7. **Kejadian terakhir** di bawah: catatan suspend, sesi mati,

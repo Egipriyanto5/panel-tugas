@@ -190,10 +190,10 @@ height:100%;display:flex;flex-direction:column}
 -webkit-box-orient:vertical;overflow:hidden;line-height:1.35}
 #cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:auto;
 padding-top:10px}
-#cards .cardbtns button{flex:1 1 100%;padding:8px 4px;font-size:12px}
+#cards .cardbtns button{flex:1 1 45%;padding:8px 4px;font-size:12px}
 @media(min-width:900px){
 #cards{grid-template-columns:repeat(3,1fr);gap:12px}
-#cards .cardbtns button{flex:1 1 30%}
+#cards .cardbtns button{flex:1 1 22%}
 }
 </style></head><body><div class="wrap">
 <div class="head"><h1>Panel Tugas</h1><span class="pill" id="aktif">…</span>
@@ -349,6 +349,8 @@ async function refresh(){
       :["STOP","ERROR","SELESAI"].includes(a.status)
        ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ COBA LAGI</button>`
        :`<button class="offbtn" onclick="akunControl('${esc(a.nama)}','stop')">■ STOP AKUN</button>`}
+     <button onclick="akunControl('${esc(a.nama)}','ganti-ip')">
+      GANTI IP</button>
      <button onclick="pasangCookie('${esc(a.nama)}')">
       Pasang/Ganti Cookie</button>
      <button class="del" onclick="hapusAkun('${esc(a.nama)}')">
@@ -566,13 +568,16 @@ def make_handler(engine, password):
                 return
             if path.startswith("/api/akun/"):
                 parts = path.split("/")
-                # /api/akun/<nama>/jalan|stop
-                if len(parts) != 5 or parts[4] not in ("jalan", "stop"):
+                # /api/akun/<nama>/jalan|stop|ganti-ip
+                if len(parts) != 5 or parts[4] not in (
+                        "jalan", "stop", "ganti-ip"):
                     self._json(400, {"error": "aksi tidak dikenal"})
                     return
                 nama = unquote(parts[3])
                 if parts[4] == "jalan":
                     msg = engine.start_account(nama)
+                elif parts[4] == "ganti-ip":
+                    msg = engine.ganti_ip(nama)
                 else:
                     msg = engine.stop_account(nama)
                 record_event(msg)
@@ -716,7 +721,8 @@ def tambah_akun(engine, body):
         store.accounts.append(a)
     out = ig.login_account(
         username, password, totp, a,
-        proxy=eng.proxy_url(store.settings, username))
+        proxy=eng.proxy_url(store.settings, username,
+                            a.get("proxy_salt", 0)))
     password = totp = ""
     if not out.get("ok"):
         msg = ("Login GAGAL: " + str(out.get("error"))[:300]

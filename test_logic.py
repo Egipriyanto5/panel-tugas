@@ -373,6 +373,106 @@ with tempfile.TemporaryDirectory() as td:
     cek("engine proxy_url_for per akun",
         e.proxy_url_for({"nama": "akun1"}) == u1)
 
+# GANTI IP: salt per akun -> sessid/IP baru, akun lain tetap
+cek("sessid salt 0 = legacy, salt naik = beda",
+    eng.sessid_for("akun1", 0) == eng.sessid_for("akun1")
+    and eng.sessid_for("akun1", 1) != eng.sessid_for("akun1", 0)
+    and eng.sessid_for("akun1", 2) != eng.sessid_for("akun1", 1)
+    and eng.sessid_for("Akun1", 1) == eng.sessid_for("akun1", 1))
+cek("proxy_url salt beda, akun lain tidak berubah",
+    eng.proxy_url(pset, "akun1", 1) != u1
+    and eng.proxy_url(pset, "akun2", 0) == u2
+    and f"sessid.{eng.sessid_for('akun1', 1)}"
+    in eng.proxy_url(pset, "akun1", 1))
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "accounts.json")
+    st = eng.Store(path)
+    st.settings.update(pset)
+    acc = eng.normalize_account({
+        "nama": "lucia", "sessionid": "dummy-sesi",
+        "cookie_token": "t", "cookie_kd": "k"})
+    acc["_rt"] = {"status": "macet", "target": "-",
+                  "info": "ClientConnectionError dummy",
+                  "jeda_sampai": 999, "macet_count": 7}
+    lain = eng.normalize_account({"nama": "lain"})
+    lain["_rt"] = dict(acc["_rt"], status="antri", info="",
+                       macet_count=0)
+    st.accounts.extend([acc, lain])
+    st.save()
+    kejadian = []
+    e = eng.Engine(st, kejadian.append)
+    url_lama, url_lain = e.proxy_url_for(acc), e.proxy_url_for(lain)
+    msg = e.ganti_ip("lucia")
+    cek("ganti_ip: salt naik, macet bersih, akun lain tetap",
+        acc["proxy_salt"] == 1 and acc["_rt"]["info"] == ""
+        and acc["_rt"]["macet_count"] == 0
+        and acc["_rt"]["status"] == "antri"
+        and e.proxy_url_for(acc) != url_lama
+        and e.proxy_url_for(lain) == url_lain
+        and lain["proxy_salt"] == 0
+        and any("ganti IP" in k for k in kejadian)
+        and "diganti" in msg)
+    # persist + export/import mempertahankan salt
+    st2 = eng.Store(path)
+    cek("proxy_salt persist di store",
+        st2.find("lucia")["proxy_salt"] == 1)
+    st3 = eng.Store(os.path.join(td, "lain.json"))
+    st3.import_json(st.export_json())
+    cek("export/import mempertahankan proxy_salt",
+        st3.find("lucia")["proxy_salt"] == 1
+        and st3.find("lain")["proxy_salt"] == 0)
+    # proxy mati: pesan jelas, salt tidak naik
+    st.settings["proxy_on"] = False
+    msg = e.ganti_ip("lucia")
+    cek("ganti_ip proxy mati: ditolak, salt tetap",
+        acc["proxy_salt"] == 1 and "Proxy lagi mati" in msg)
+    cek("ganti_ip akun tidak ada",
+        e.ganti_ip("hantu") == "Akun tidak ada.")
+    # restart worker: engine jalan + akun enabled LENGKAP
+    st.settings["proxy_on"] = True
+    jalan = []
+    e._jalan = lambda a, gen: jalan.append(a["nama"])
+    e.running = True
+    e.generation += 1
+    msg = e.ganti_ip("lucia")
+    for _ in range(50):
+        if jalan:
+            break
+        time.sleep(0.05)
+    cek("ganti_ip restart worker akun itu saja",
+        acc["proxy_salt"] == 2 and jalan == ["lucia"]
+        and "jalan lagi" in msg)
+    # worker hidup (lagi jeda/macet): dihentikan, lalu resubmit
+    hidup = []
+    lepas = threading.Event()
+
+    def jalan_hidup(a, gen):
+        hidup.append(a["nama"])
+        if len(hidup) == 1:
+            lepas.wait(5)      # worker pertama "lagi jalan"
+    e._jalan = jalan_hidup
+    for _ in range(50):        # tunggu worker sebelumnya benar-benar keluar
+        if "lucia" not in e.threads:
+            break
+        time.sleep(0.05)
+    e.running = True
+    with e.lock:
+        e._submit(acc)
+    for _ in range(50):
+        if hidup:
+            break
+        time.sleep(0.05)
+    msg = e.ganti_ip("lucia")
+    lepas.set()                # worker lama keluar -> resubmit
+    for _ in range(50):
+        if len(hidup) >= 2:
+            break
+        time.sleep(0.05)
+    cek("ganti_ip worker hidup di-restart, salt naik lagi",
+        acc["proxy_salt"] == 3 and hidup == ["lucia", "lucia"]
+        and "di-restart" in msg
+        and acc["_rt"]["status"] != "dimatikan")
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)
