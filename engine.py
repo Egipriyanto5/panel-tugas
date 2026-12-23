@@ -156,6 +156,21 @@ def perlu_ganti_ip(info):
                 and not _JANGAN_ROTASI.search(teks))
 
 
+# Checkpoint/suspended accounts (Egi, 24 Des): rest a full hour,
+# then ONE automatic recheck attempt; still checkpoint = rest
+# another hour. Never hammer (AccountSuspended used to fall into
+# macet and retry every 60s).
+CHECKPOINT_RECHECK = 3600
+_CHECKPOINT = re.compile(
+    r"AccountSuspended|ChallengeRequired|challenge_required"
+    r"|checkpoint|account.{0,20}suspend|suspend.{0,20}account",
+    re.IGNORECASE)
+
+
+def is_checkpoint(info):
+    return bool(_CHECKPOINT.search(str(info or "")))
+
+
 # ---------- auto-WD (pure helpers, unit-tested) ----------
 # Proven live: POST /api/wallet/withdraw {amount, method:
 # "usdt_bep20", wallet_address, key:""} with door/token/kd cookies.
@@ -270,6 +285,22 @@ def _parse_waktu(v):
 # same second. Rapid submits trigger the per-account COOLDOWN.
 SUBMIT_GAP = 5.0
 GLOBAL_SUBMIT_GAP = 1.0
+
+# Only claim tasks with plenty of slots left (Egi, 24 Des):
+# list rows carry `left` (tersisa); tasks at/under 500 keep
+# coming back SLOTS_TAKEN/penuh, so skip them entirely and
+# page deeper (up to 9) looking for left > 500.
+MIN_LEFT = 500
+MAX_TASK_PAGE = 9
+
+
+def left_ok(row):
+    """True only when row['left'] is a number strictly > 500.
+    Missing/invalid left = not claimable."""
+    try:
+        return float(row.get("left")) > MIN_LEFT
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def next_submit_slot(last_akun, last_global, now):
@@ -770,6 +801,10 @@ def normalize_account(row):
         # balance is seen back at/below $0.10 (it drops after WD),
         # so a rebuilt balance withdraws immediately, no 6h wait.
         "wd_armed": row.get("wd_armed", True) is not False,
+        # Checkpoint rest: hourly auto-recheck schedule.
+        "checkpoint_info": row.get("checkpoint_info") or "",
+        "checkpoint_recheck_at":
+            row.get("checkpoint_recheck_at") or 0,
     }
     if not a["settings"] and row.get("pySettings"):
         try:
@@ -809,6 +844,60 @@ class Engine:
         # Periodic auto-WD sweep (in addition to balance refresh /
         # CEK triggers). No-op while wd_auto is off.
         threading.Thread(target=self._wd_loop, daemon=True).start()
+        # Hourly checkpoint recheck (1 attempt/account/hour).
+        threading.Thread(target=self._checkpoint_loop,
+                         daemon=True).start()
+
+    def _tandai_checkpoint(self, a, info):
+        """Park a checkpoint/suspended account for 1 hour."""
+        a["checkpoint_info"] = str(info or "")[:300]
+        a["checkpoint_recheck_at"] = time.time() + CHECKPOINT_RECHECK
+        a["_rt"].update(
+            status="STOP", target="-",
+            info=(str(info or "")[:200]
+                  + " | checkpoint: istirahat 1 jam, "
+                    "recheck otomatis"),
+            jeda_sampai=a["checkpoint_recheck_at"])
+        self.store.save()
+        self.notify(
+            f"[{a['nama']}] checkpoint/suspend, istirahat 1 jam, "
+            f"recheck otomatis sesudahnya: "
+            f"{str(info or '')[:160]}")
+
+    def _recheck_checkpoint_once(self, now=None):
+        """Start at most one due checkpoint account (stagger, no
+        burst). Returns list of names started."""
+        now = time.time() if now is None else now
+        if not self.running:
+            return []
+        for a in list(self.store.accounts):
+            if not a.get("enabled", True):
+                continue
+            if a["nama"] in self.aktif:
+                continue
+            if account_state(a) != "LENGKAP":
+                continue
+            due = a.get("checkpoint_recheck_at") or 0
+            if not due or due > now:
+                continue
+            if a["_rt"].get("status") not in ("STOP", "macet"):
+                continue
+            a["checkpoint_recheck_at"] = 0
+            self.store.save()
+            self.notify(
+                f"[{a['nama']}] recheck checkpoint otomatis "
+                f"(1x percobaan)")
+            self.start_account(a["nama"])
+            return [a["nama"]]
+        return []
+
+    def _checkpoint_loop(self):
+        while True:
+            time.sleep(30)
+            try:
+                self._recheck_checkpoint_once()
+            except Exception:
+                pass
 
     def proxy_url_for(self, a):
         """Sticky residential proxy for this account's IG traffic,
@@ -1263,18 +1352,27 @@ class Engine:
         return larang
 
     def _ambil_tugas(self, a):
+        """Claimable tasks: left > 500 only (Egi, 24 Des), minus
+        forbidden ids. Pages deeper (up to 9) while fewer than 5
+        clean tasks found; [] when nothing qualifies anywhere --
+        caller rests (nunggu) instead of claiming penuh tasks."""
         follow, like, gagal = [], [], None
-        for page in (1, 2, 3):
+        for page in range(1, MAX_TASK_PAGE + 1):
+            baru = 0
             for action, acc in (("follow", follow), ("like", like)):
                 try:
-                    acc.extend(self._ambil_rows(a, action, page))
+                    rows = self._ambil_rows(a, action, page)
+                    baru += len(rows)
+                    acc.extend(rows)
                 except Exception as e:
                     gagal = gagal or e
             merged = merge_tasks(follow, like)
             larang = self._tugas_terlarang(a)
             bersih = [t for t in merged
-                      if t["row"].get("id") not in larang]
-            if len(bersih) >= 5 or page == 3:
+                      if t["row"].get("id") not in larang
+                      and left_ok(t["row"])]
+            if len(bersih) >= 5 or page == MAX_TASK_PAGE \
+                    or baru == 0:
                 if not bersih and gagal and not merged:
                     raise gagal
                 return bersih
@@ -1454,6 +1552,16 @@ class Engine:
 
     def _jalan_isi(self, a, gen):
         rt = a["_rt"]
+        due = a.get("checkpoint_recheck_at") or 0
+        if due > time.time():
+            # Still resting from checkpoint (e.g. after update):
+            # do not attempt until the hourly recheck fires.
+            rt.update(status="STOP", target="-",
+                      info=(a.get("checkpoint_info", "")
+                            + " | checkpoint: istirahat 1 jam, "
+                              "recheck otomatis"),
+                      jeda_sampai=due)
+            return
         if True:
             jeda = 5 + self.rnd.randint(0, 15)
             rt.update(status="jeda", jeda_sampai=time.time() + jeda)
@@ -1478,6 +1586,9 @@ class Engine:
                     return
                 rt.update(status="login", jeda_sampai=0)
             if sesi.get("status") == "macet":
+                if is_checkpoint(sesi.get("info")):
+                    self._tandai_checkpoint(a, sesi.get("info", ""))
+                    return
                 rt.update(status="macet", info=sesi.get("info", ""))
                 self.notify(f"[{a['nama']}] cek sesi macet: "
                             f"{sesi.get('info', '')[:160]}")
@@ -1527,7 +1638,16 @@ class Engine:
                     # 3 targets claimed, only the 3rd followed).
                     tasks = [pending] if pending else self._ambil_tugas(a)
                     if not tasks:
-                        raise Exception("list kosong")
+                        # Nothing with left > 500 on any page:
+                        # rest a minute, don't claim penuh tasks.
+                        rt.update(
+                            status="nunggu",
+                            info="tidak ada tugas tersisa >500, "
+                                 "istirahat 60s",
+                            jeda_sampai=time.time() + 60)
+                        if not self._sleep(60, a, gen):
+                            break
+                        continue
                 except Exception as e:
                     rt.update(status="jeda", info=str(e)[:160],
                               jeda_sampai=time.time() + 60)
@@ -1603,11 +1723,18 @@ class Engine:
                         break
                     if hasil == "ganti_ip":
                         hasil = "macet"   # rotasi habis: macet biasa
+                    if hasil == "stop" and is_checkpoint(rt["info"]):
+                        self._tandai_checkpoint(a, rt["info"])
+                        return
                     if hasil == "stop":
                         rt.update(status="STOP", target="-", jeda_sampai=0)
                         self.store.save()
                         self.notify(f"[{a['nama']}] STOP/suspend: "
                                     f"{rt['info'][:200]}")
+                        return
+                    if hasil == "macet" and not executed \
+                            and is_checkpoint(rt["info"]):
+                        self._tandai_checkpoint(a, rt["info"])
                         return
                     if hasil == "macet" and not executed:
                         # If /start already claimed this task, retry
@@ -1628,6 +1755,8 @@ class Engine:
                     # progress x/240 and Q move immediately, then
                     # full jeda below before any next task.
                     rt["macet_count"] = 0
+                    a["checkpoint_info"] = ""
+                    a["checkpoint_recheck_at"] = 0
                     pending = None
                     rotasi = 0
                     if row.get("id") in a.get("claimed", []):
@@ -1730,6 +1859,7 @@ class Engine:
                 return (f"{a['nama']} belum bisa jalan: {state}. "
                         "Login/import sesi + pasang cookie dulu.")
             a["enabled"] = True
+            a["checkpoint_recheck_at"] = 0
             rt = a["_rt"]
             if rt.get("status") in ("STOP", "ERROR", "macet",
                                     "dimatikan", "SESI MATI"):
@@ -1851,7 +1981,13 @@ class Engine:
                         and account_state(a) == "LENGKAP" \
                         and a["nama"] not in self.aktif:
                     self._submit(a)
-                if not self.aktif:
+                if not self.aktif and not any(
+                        x.get("enabled", True)
+                        and (x.get("checkpoint_recheck_at") or 0)
+                        > time.time()
+                        for x in self.store.accounts):
+                    # Keep engine "running" while checkpoint
+                    # accounts rest, so hourly recheck can fire.
                     self.running = False
 
     def stop(self):

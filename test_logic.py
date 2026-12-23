@@ -931,14 +931,53 @@ with tempfile.TemporaryDirectory() as td:
     e.penuh_cache["q1"] = {103: time.time() + 600}   # SLOTS_TAKEN
     a1["queue"] = [104]                 # sudah di-Q sendiri
     rows = {1: [{"id": i, "target": f"@t{i}", "reward": 9 - i,
-                 "action": "follow"} for i in (101, 102, 103, 104)],
+                 "action": "follow", "left": 9999}
+                for i in (101, 102, 103, 104)],
             2: [{"id": 201, "target": "@bebas", "reward": 1,
-                 "action": "follow"}]}
+                 "action": "follow", "left": 9999}]}
     e._ambil_rows = lambda a, action, page=1: \
         rows.get(page, []) if action == "follow" else []
     hasil = e._ambil_tugas(a1)
     cek("ambil tugas: skip rebutan/penuh/Q, ambil halaman 2",
         [t["row"]["id"] for t in hasil] == [201])
+    # filter tersisa >500 (Egi 24 Des): 500 pas ditolak, 501 lolos,
+    # left hilang/invalid ditolak, page dalam dicari sampai 9
+    cek("left_ok batas 500/501/hilang",
+        not eng.left_ok({"left": 500})
+        and eng.left_ok({"left": 501})
+        and not eng.left_ok({"left": 47})
+        and not eng.left_ok({})
+        and not eng.left_ok({"left": "banyak"}))
+    halaman = []
+    rows2 = {1: [{"id": 301, "target": "@a", "reward": 5,
+                   "action": "follow", "left": 500},
+                  {"id": 302, "target": "@b", "reward": 4,
+                   "action": "follow", "left": 96}],
+             2: [{"id": 303, "target": "@c", "reward": 3,
+                  "action": "follow", "left": 258}],
+             3: [{"id": 304, "target": "@d", "reward": 2,
+                  "action": "follow", "left": 2498}]}
+    def ambil2(a, action, page=1):
+        if action == "follow":
+            halaman.append(page)
+            return rows2.get(page, [])
+        return []
+    e._ambil_rows = ambil2
+    hasil = e._ambil_tugas(a1)
+    cek("filter left>500: page 1-2 habis, dapat di page 3",
+        [t["row"]["id"] for t in hasil] == [304]
+        and halaman == [1, 2, 3, 4])  # page 4 kosong: berhenti
+    # tidak ada yang >500 sampai page 9: kosong (caller nunggu)
+    halaman.clear()
+    rows3 = {p: [{"id": 400 + p, "target": "@x", "reward": 1,
+                  "action": "follow", "left": 100}]
+             for p in range(1, 10)}
+    e._ambil_rows = lambda a, action, page=1: \
+        (halaman.append(page) or rows3.get(page, [])) \
+        if action == "follow" else []
+    hasil = e._ambil_tugas(a1)
+    cek("left<=500 semua: kosong sesudah page 9",
+        hasil == [] and halaman == list(range(1, 10)))
     # reserve konflik: penuh tanpa panggil /start
     e.task_inflight[201] = "q2"
     panggil = []
@@ -953,6 +992,38 @@ with tempfile.TemporaryDirectory() as td:
     a1["queue_ts"] = {"1": time.time() - 8000, "2": time.time()}
     e._prune_queue(a1)
     cek("prune Q lama >2 jam", a1["queue"] == [2])
+    # checkpoint/suspend: istirahat 1 jam, recheck 1x, tidak hammer
+    cek("is_checkpoint klasifikasi",
+        eng.is_checkpoint("AccountSuspended: challenge_required")
+        and eng.is_checkpoint("ChallengeRequired checkpoint")
+        and not eng.is_checkpoint("FeedbackRequired feedback_required")
+        and not eng.is_checkpoint("ClientConnectionError"))
+    log = []
+    e.notify = log.append
+    e._tandai_checkpoint(a1, "AccountSuspended: challenge_required")
+    cek("checkpoint parkir 1 jam status STOP",
+        a1["_rt"]["status"] == "STOP"
+        and 3500 < a1["checkpoint_recheck_at"] - time.time() <= 3600
+        and any("istirahat 1 jam" in t for t in log))
+    e.running = True
+    e._submit = lambda a: log.append("submit:" + a["nama"])
+    cek("recheck belum waktunya: tidak jalan",
+        e._recheck_checkpoint_once() == [])
+    a1["checkpoint_recheck_at"] = time.time() - 1
+    a2["_rt"]["status"] = "STOP"
+    a2["checkpoint_recheck_at"] = time.time() - 1
+    mulai = e._recheck_checkpoint_once()
+    cek("recheck jatuh tempo: 1 akun saja (stagger)",
+        mulai == ["q1"] and "submit:q1" in log
+        and "submit:q2" not in log
+        and any("recheck checkpoint otomatis" in t for t in log))
+    a2["enabled"] = False
+    cek("recheck akun dimatikan: dilewati",
+        e._recheck_checkpoint_once() == [])
+    e.running = False
+    a2["enabled"] = True
+    cek("recheck engine berhenti: tidak jalan",
+        e._recheck_checkpoint_once() == [])
 
 
 print()
