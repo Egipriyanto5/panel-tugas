@@ -810,6 +810,11 @@ cek("UI Riwayat + PERBAIKI SESI + badge SESI MATI",
     and "sesibadge" in dash.DASH_HTML
     and "perbaikiSesi" in dash.DASH_HTML)
 
+cek("UI tab + list ringkas + cari/filter + expand",
+    all(t in dash.DASH_HTML for t in
+        ["tab-akun", "tab-logwd", "tab-riwayat", "tab-setting",
+         "akun_search", "akunFilter", "toggleAkun", "expandedAkun",
+         "stickyhead", "Sesi Mati", "renderAccounts"]))
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

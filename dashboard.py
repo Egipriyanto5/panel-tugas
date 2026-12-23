@@ -110,7 +110,43 @@ button{width:100%;margin-top:14px;padding:14px;border:0;cursor:pointer;
 border-radius:14px;background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;font-size:16px;
 font-weight:800;box-shadow:0 10px 24px rgba(46,230,168,.28)}
 button:active{transform:scale(.98)}
-.err{color:#FF7A7A;font-size:14px;margin:12px 0 0}</style></head><body><form class="card" method="post" action="/login">
+.err{color:#FF7A7A;font-size:14px;margin:12px 0 0}
+.stickyhead{position:sticky;top:0;z-index:60;padding-top:8px;
+background:linear-gradient(180deg,rgba(7,11,18,.97) 82%,rgba(7,11,18,0))}
+.tabs{display:flex;gap:8px;margin:0 0 14px}
+.tabs button{flex:1;padding:12px 2px;border-radius:14px;cursor:pointer;
+border:1px solid rgba(255,255,255,.1);background:rgba(18,26,38,.8);
+color:#93A4B8;font-size:14px;font-weight:800;transition:filter .15s}
+.tabs button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);
+color:#05231A;border:0;box-shadow:0 8px 22px rgba(46,230,168,.25)}
+.tabpanel{display:none}.tabpanel.on{display:block}
+.searchbar{margin:0 0 10px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+.chips button{padding:8px 14px;border-radius:999px;cursor:pointer;
+border:1px solid rgba(255,255,255,.12);background:rgba(38,50,66,.8);
+color:#A9BACD;font-size:13px;font-weight:700}
+.chips button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);
+color:#05231A;border:0}
+#cards{display:flex;flex-direction:column;gap:8px}
+#cards .card{margin:0;padding:11px 14px;border-radius:16px;cursor:pointer}
+#cards .card:hover{transform:none;border-color:rgba(46,230,168,.35)}
+#cards .avatar{width:38px;height:38px;flex:0 0 38px;font-size:16px;border-radius:12px}
+#cards .row{gap:10px}
+#cards .name{font-size:14px}
+#cards .st{padding:3px 10px;font-size:11px}
+#cards .bar{margin:8px 0 0;height:5px}
+#cards .meta,#cards .target,#cards .info{font-size:12px}
+#cards .info{display:block;overflow:visible}
+.rowmain{flex:1;min-width:0}
+.rowmeta{color:#93A4B8;font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rowbal{color:#2EE6A8;font-weight:800;font-size:14px;white-space:nowrap}
+.chev{color:#93A4B8;font-size:15px;flex:0 0 auto;transition:transform .2s}
+.card.open .chev{transform:rotate(90deg)}
+.detail{margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.07);cursor:default}
+#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:10px}
+#cards .cardbtns button{flex:1 1 30%;padding:9px 4px;font-size:12px}
+@media(min-width:900px){#cards .cardbtns button{flex:1 1 18%}}
+</style></head><body><form class="card" method="post" action="/login">
 <div class="logo">P</div>
 <h1>Panel Tugas</h1><p class="sub">Masukkan password dashboard</p>
 <input type="password" name="password" autofocus
@@ -292,7 +328,7 @@ height:100%;display:flex;flex-direction:column}
 #cards{grid-template-columns:repeat(3,1fr);gap:13px}
 #cards .cardbtns button{flex:1 1 22%}
 }</style></head><body><div class="wrap">
-<div class="hero">
+<div class="stickyhead"><div class="hero">
 <div class="head"><div class="brand"><div class="logo">P</div>
 <div><h1>Panel Tugas</h1><div class="clock" id="clock">…</div></div></div>
 <span class="pill" id="aktif">…</span></div>
@@ -311,8 +347,10 @@ height:100%;display:flex;flex-direction:column}
 <button class="cek" onclick="control('cek')">CEK</button>
 <button class="stop" onclick="control('stop')">■ STOP SEMUA</button>
 </div>
-<div id="msg"></div>
-<div id="cards"></div>
+<div id="msg"></div></div>
+<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">Akun</button><button data-tab="logwd" onclick="showTab('logwd',this)">Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">Setting</button></div>
+<div class="tabpanel on" id="tab-akun"><div class="searchbar"><input id="akun_search" placeholder="Cari akun..." autocomplete="off" oninput="akunSearch(this.value)"></div><div class="chips" id="akun_chips"><button class="on" onclick="akunFilter('semua',this)">Semua</button><button onclick="akunFilter('jeda',this)">Jeda</button><button onclick="akunFilter('stop',this)">STOP</button><button onclick="akunFilter('macet',this)">Macet</button><button onclick="akunFilter('siapwd',this)">Siap WD</button><button onclick="akunFilter('sesimati',this)">Sesi Mati</button></div><div id="cards"></div></div>
+<div class="tabpanel" id="tab-setting">
 <div class="settings"><h2>Tambah Akun</h2>
 <div class="grid">
 <label>Username IG (tanpa @)<input id="t_user" autocomplete="off">
@@ -369,23 +407,6 @@ Panel Tugas / VPS lain)<input id="imp_file" type="file"
 accept=".json,application/json"></label>
 <button class="save" onclick="importAkun()">IMPORT FILE ITU</button>
 </div>
-<div class="settings"><h2>💸 Log Withdraw</h2>
-<div class="wdtot">
-<div><b id="wd_today">$0.00</b><span>TERKIRIM HARI INI</span></div>
-<div><b id="wd_all">$0.00</b><span>TOTAL TERKIRIM</span></div>
-</div>
-<div class="wdfilter" id="wd_filter">
-<button class="on" onclick="wdFilter('semua',this)">Semua</button>
-<button onclick="wdFilter('submitted',this)">Terkirim</button>
-<button onclick="wdFilter('repeated',this)">Sudah diajukan</button>
-<button onclick="wdFilter('error',this)">Error</button>
-<button onclick="wdFilter('skipped',this)">Dilewati</button>
-</div>
-<div id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
-<button class="save" onclick="exportWdLog()">EXPORT LOG WD
-(download JSON, wallet tersamar)</button></div>
-<div class="settings"><h2>Riwayat</h2>
-<div id="events"><div class="ev">Belum ada riwayat.</div></div></div>
 <div class="settings"><h2>Setting</h2><div class="grid">
 <label>Paralel akun<input id="s_paralel" type="number" min="1" max="50">
 </label>
@@ -441,6 +462,23 @@ export. Pastikan jaringan BEP20, salah wallet dana bisa hilang.</p>
 </button>
 <button class="save" id="proxy_test_btn" onclick="tesProxy()"
 style="margin-top:10px">TES PROXY (cek IP keluar)</button></div>
+</div><div class="tabpanel" id="tab-logwd"><div class="settings"><h2>💸 Log Withdraw</h2>
+<div class="wdtot">
+<div><b id="wd_today">$0.00</b><span>TERKIRIM HARI INI</span></div>
+<div><b id="wd_all">$0.00</b><span>TOTAL TERKIRIM</span></div>
+</div>
+<div class="wdfilter" id="wd_filter">
+<button class="on" onclick="wdFilter('semua',this)">Semua</button>
+<button onclick="wdFilter('submitted',this)">Terkirim</button>
+<button onclick="wdFilter('repeated',this)">Sudah diajukan</button>
+<button onclick="wdFilter('error',this)">Error</button>
+<button onclick="wdFilter('skipped',this)">Dilewati</button>
+</div>
+<div id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
+<button class="save" onclick="exportWdLog()">EXPORT LOG WD
+(download JSON, wallet tersamar)</button></div>
+</div><div class="tabpanel" id="tab-riwayat"><div class="settings"><h2>Riwayat</h2>
+<div id="events"><div class="ev">Belum ada riwayat.</div></div></div></div>
 </div><script>
 const CSRF="__CSRF__";
 const COLORS=["#4f7ddf","#2ea86b","#c94f7c","#7c5cd6","#d98a2b",
@@ -450,11 +488,93 @@ return COLORS[h%COLORS.length]}
 function esc(s){return String(s??"").replace(/[&<>"']/g,
 c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 let settingsLoaded=false;
+let lastData=null,searchQuery="",filterAkun="semua";
+const expandedAkun=new Set();
+function showTab(name,btn){
+ document.querySelectorAll(".tabpanel").forEach(el=>
+  el.classList.toggle("on",el.id==="tab-"+name));
+ document.querySelectorAll("#tabs button").forEach(b=>
+  b.classList.toggle("on",b.dataset.tab===name));
+}
+function akunSearch(v){searchQuery=v.trim().toLowerCase();
+ if(lastData)renderAccounts(lastData);}
+function akunFilter(f,btn){filterAkun=f;
+ document.querySelectorAll("#akun_chips button").forEach(b=>
+  b.classList.toggle("on",b===btn));
+ if(lastData)renderAccounts(lastData);}
+function toggleAkun(nama){
+ expandedAkun.has(nama)?expandedAkun.delete(nama)
+  :expandedAkun.add(nama);
+ if(lastData)renderAccounts(lastData);}
+function sesiMatiAkun(a){return a.state==="SESI MATI"||a.status==="SESI MATI"}
+function rankAkun(a){
+ if(sesiMatiAkun(a))return 0;
+ if(["STOP","ERROR"].includes(a.status))return 1;
+ if(a.status==="macet")return 2;
+ if(!a.enabled)return 3;
+ return 4;}
+function lolosFilter(a){
+ if(searchQuery&&!a.nama.toLowerCase().includes(searchQuery))
+  return false;
+ switch(filterAkun){
+  case "jeda":return["jeda","cooldown","nunggu","penuh"].includes(a.status);
+  case "stop":return["STOP","ERROR"].includes(a.status)||!a.enabled;
+  case "macet":return a.status==="macet";
+  case "siapwd":return a.balance!=null&&a.balance>0.10;
+  case "sesimati":return sesiMatiAkun(a);
+  default:return true;}}
+function renderAccounts(d){
+  const box=document.getElementById("cards");
+  if(!d.accounts.length){box.innerHTML=
+   '<div class="empty">Belum ada akun. Buka tab Setting, isi form Tambah Akun.</div>';
+   return;}
+  const list=d.accounts.filter(lolosFilter)
+   .slice().sort((x,y)=>rankAkun(x)-rankAkun(y)
+    ||x.nama.localeCompare(y.nama));
+  if(!list.length){box.innerHTML=
+   '<div class="empty">Tidak ada akun cocok dengan cari/filter ini.</div>';
+   return;}
+  box.innerHTML=list.map(a=>{
+   const pct=a.max_hari?Math.min(100,a.tugas/a.max_hari*100):0;
+   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
+   const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
+   const active=["follow","like","kerja","login"].includes(a.status);
+   const wd=a.balance!=null&&a.balance>0.10;
+   const sesiMati=sesiMatiAkun(a);
+   const open=expandedAkun.has(a.nama);
+   const nm=esc(a.nama);
+   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
+    <div class="row"><div class="avatar"
+     style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
+     </div><div class="rowmain"><div class="name">${nm}</div>
+     <div class="rowmeta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari}${jeda}</div></div>
+     <span class="st ${esc(a.status)}">${esc(a.status)}</span>
+     <span class="rowbal">${bal}</span><span class="chev">›</span></div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    ${open?`<div class="detail" onclick="event.stopPropagation()">
+    ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
+    ${wd?'<span class="wdbadge">SIAP WD</span>':""}
+    <div class="target">${esc(a.status)} → ${esc(a.target)}${jeda}</div>
+    ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
+    <div class="cardbtns">
+     ${sesiMati?`<button class="repair" onclick="perbaikiSesi('${nm}')">🔧 PERBAIKI SESI</button>`:""}
+     ${!a.enabled
+      ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ JALANKAN AKUN</button>`
+      :["STOP","ERROR","SELESAI"].includes(a.status)
+       ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI</button>`
+       :`<button class="offbtn" onclick="akunControl('${nm}','stop')">■ STOP AKUN</button>`}
+     <button onclick="akunControl('${nm}','ganti-ip')">GANTI IP</button>
+     <button onclick="pasangCookie('${nm}')">Pasang/Ganti Cookie</button>
+     <button class="del" onclick="hapusAkun('${nm}')">Hapus Akun</button>
+    </div></div>`:""}
+   </div>`}).join("");
+}
 async function refresh(){
  try{
   const r=await fetch("/api/status");
   if(r.status===401){location.href="/login";return}
   const d=await r.json();
+  lastData=d;
   const aktif=document.getElementById("aktif");
   aktif.textContent=d.running?"● AKTIF":"BERHENTI";
   aktif.className="pill"+(d.running?"":" off");
@@ -488,45 +608,7 @@ async function refresh(){
     document.getElementById("s_wd_wallet").placeholder=
      "override aktif "+d.settings.wd_wallet_masked+
      " tersimpan (kosongkan = tidak diganti)";}
-  const box=document.getElementById("cards");
-  if(!d.accounts.length){box.innerHTML=
-   '<div class="empty">Belum ada akun. Isi form Tambah Akun di bawah.</div>';
-  }else
-  box.innerHTML=d.accounts.map(a=>{
-   const pct=a.max_hari?Math.min(100,a.tugas/a.max_hari*100):0;
-   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
-   const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
-   const active=["follow","like","kerja","login"].includes(a.status);
-   const wd=a.balance!=null&&a.balance>0.10;
-   const sesiMati=a.state==="SESI MATI"||a.status==="SESI MATI";
-   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}">
-    <div class="row"><div class="avatar"
-     style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
-     </div><div class="name">${esc(a.nama)}</div>
-     <span class="st ${esc(a.status)}">${esc(a.status)}</span></div>
-    <div class="bar"><i style="width:${pct}%"></i></div>
-    <div class="prog">${a.tugas}/${a.max_hari}</div>
-    <div class="meta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"}
-     ${jeda} • <span class="bal">${bal}</span></div>
-    ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
-    ${wd?'<span class="wdbadge">SIAP WD</span>':""}
-    <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
-    ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
-    <div class="cardbtns">
-     ${sesiMati?`<button class="repair" onclick="perbaikiSesi('${esc(a.nama)}')">🔧 PERBAIKI SESI</button>`:""}
-     ${!a.enabled
-      ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ JALANKAN AKUN</button>`
-      :["STOP","ERROR","SELESAI"].includes(a.status)
-       ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ COBA LAGI</button>`
-       :`<button class="offbtn" onclick="akunControl('${esc(a.nama)}','stop')">■ STOP AKUN</button>`}
-     <button onclick="akunControl('${esc(a.nama)}','ganti-ip')">
-      GANTI IP</button>
-     <button onclick="pasangCookie('${esc(a.nama)}')">
-      Pasang/Ganti Cookie</button>
-     <button class="del" onclick="hapusAkun('${esc(a.nama)}')">
-      Hapus Akun</button>
-    </div>
-   </div>`}).join("");
+  renderAccounts(d);
   renderWdLog(d.wd_log);
   const ev=document.getElementById("events");
   ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{
@@ -632,6 +714,7 @@ function sesiFileDipilih(inp){
   f.name.replace(/[.]json$/i,"");
 }
 function perbaikiSesi(nama){
+ showTab("setting");
  document.getElementById("i_user").value=nama;
  document.getElementById("i_cookie").value="";
  document.getElementById("msg").textContent=
