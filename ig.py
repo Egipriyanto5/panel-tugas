@@ -17,6 +17,7 @@ import re
 import sys
 import time
 import traceback
+import urllib.parse
 
 STOP_EXCEPTIONS = (
     "FeedbackRequired",
@@ -439,6 +440,113 @@ def login(user, password, totp, settings_json, device_json,
         return json.dumps({"ok": False, "error": msg})
 
 
+def parse_session_input(teks):
+    """Sessionid polos ATAU cookie string lengkap -> dict cookie.
+    Nilai tidak pernah dicetak/dilog. (Port DB acc v3.0.15.)"""
+    teks = (teks or "").strip().strip('"').strip("'")
+    cookies = {}
+    if "=" in teks and (";" in teks or "sessionid=" in teks):
+        for bagian in teks.split(";"):
+            bagian = bagian.strip()
+            if "=" not in bagian:
+                continue
+            nama, nilai = bagian.split("=", 1)
+            nama = nama.strip()
+            nilai = nilai.strip().strip('"')
+            if nama and nilai:
+                cookies[nama] = urllib.parse.unquote(nilai)
+    elif teks:
+        cookies["sessionid"] = urllib.parse.unquote(teks)
+    return cookies
+
+
+def login_sessionid(user, raw, device_json, proxy=None):
+    """Tambah/perbaiki akun via sessionid (dari Ig Hub/browser).
+    Verifikasi account_info + username cocok sebelum sesi disimpan.
+    Sessionid/cookie tidak pernah masuk pesan error/log."""
+    cookies = parse_session_input(raw)
+    sessionid = cookies.get("sessionid", "")
+    secrets = [raw, sessionid] + list(cookies.values()) \
+        + _proxy_secrets(proxy)
+    if not sessionid:
+        return json.dumps({"ok": False, "error":
+            "sessionid tidak ketemu. Tempel sessionid saja atau "
+            "cookie string lengkap yang ada sessionid=...-nya, "
+            "bukan nama file .json."})
+    if ":" not in sessionid or len(sessionid) < 20:
+        return json.dumps({"ok": False, "error":
+            "Format sessionid tidak valid (terlalu pendek / tidak "
+            "ada titik dua). Salin isi sessionid lengkap dari "
+            "Ig Hub, bukan nama file. Jangan login beruntun."})
+    try:
+        device = json.loads(device_json) if device_json else {}
+        cl = _new_client()
+        _apply_device(cl, device)
+        _setup(cl)
+        if proxy:
+            cl.set_proxy(proxy)
+        for nama in ("mid", "ig_did", "csrftoken", "ds_user_id",
+                     "rur"):
+            if cookies.get(nama):
+                try:
+                    cl.private.cookies.set(
+                        nama, cookies[nama], domain=".instagram.com")
+                except Exception:
+                    pass
+        cl.login_by_sessionid(sessionid)
+        info = cl.account_info()
+        asli = (getattr(info, "username", "") or "").strip()
+        if asli and asli.lower() != \
+                (user or "").strip().lstrip("@").lower():
+            return json.dumps({"ok": False, "error":
+                "Username tidak cocok: sessionid ini milik @"
+                + asli + ", bukan @" + user
+                + ". Sesi TIDAK disimpan. Isi username yang benar "
+                "lalu coba lagi."})
+        out = json.loads(_extract(cl, "OK",
+                                  "sessionid terverifikasi"))
+        # Cookie pendamping dari input ikut tersimpan di settings.
+        try:
+            settings = json.loads(out.get("settings") or "{}")
+            ck = settings.get("cookies")
+            if not isinstance(ck, dict):
+                ck = {}
+                settings["cookies"] = ck
+            for nama, nilai in cookies.items():
+                ck.setdefault(nama, nilai)
+            if cookies.get("mid") and not settings.get("mid"):
+                settings["mid"] = cookies["mid"]
+            settings.pop("proxy", None)
+            settings["username"] = asli or user
+            out["settings"] = json.dumps(settings)
+            if not out.get("mid"):
+                out["mid"] = cookies.get("mid", "")
+            if not out.get("csrftoken"):
+                out["csrftoken"] = cookies.get("csrftoken", "")
+        except Exception:
+            pass
+        out["username"] = asli or user
+        return json.dumps(out)
+    except Exception as e:  # noqa: BLE001
+        name = type(e).__name__
+        msg = _scrub(f"{name}: {e}", secrets)
+        low = (name + " " + str(e)).lower()
+        if "checkpoint" in low or "challenge" in low or \
+                name in ("ChallengeRequired", "AccountSuspended"):
+            msg += (" | Akun kena checkpoint/challenge. Perbaiki "
+                    "dulu di Ig Hub/aplikasi IG, ambil sessionid "
+                    "baru, coba lagi. Jangan login beruntun.")
+        elif "invalid sessionid" in low or name == "AssertionError":
+            msg += (" | Sessionid ditolak/tidak valid atau sudah "
+                    "mati. Ambil sessionid baru dari Ig Hub yang "
+                    "sudah login. Jangan login beruntun.")
+        elif name in ("ClientThrottledError", "RateLimitError",
+                      "PleaseWaitFewMinutes"):
+            msg += (" | Kena rate-limit, istirahat dulu jangan "
+                    "retry beruntun.")
+        return json.dumps({"ok": False, "error": msg})
+
+
 def check_session(settings_json, device_json, session_json,
                   proxy=None):
     """Return ok/status aktif|mati. Network errors are 'macet', not
@@ -610,5 +718,17 @@ def do_action(act, target, account, proxy=None):
                             json.dumps(account.get("device") or {}),
                             json.dumps(sess), proxy))
     if out.get("settings"):
+        out["settings"] = json.loads(out["settings"])
+    return out
+
+def login_sessionid_account(user, raw, account, proxy=None):
+    """Dict wrapper login_sessionid. Returns ok/error | settings."""
+    dev = account.get("device") or {}
+    if dev and not dev.get("device_settings"):
+        dev["device_settings"] = new_device()["device_settings"]
+        account["device"] = dev
+    out = json.loads(login_sessionid(
+        user, raw, json.dumps(account.get("device") or {}), proxy))
+    if out.get("ok") and out.get("settings"):
         out["settings"] = json.loads(out["settings"])
     return out

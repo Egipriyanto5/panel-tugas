@@ -899,6 +899,104 @@ cek("UI Riwayat + PERBAIKI SESI + badge SESI MATI",
     and "sesibadge" in dash.DASH_HTML
     and "perbaikiSesi" in dash.DASH_HTML)
 
+
+# tambah/perbaiki via sessionid (port DB acc v3.0.15, terbukti Yuki)
+import ig as igmod
+cek("parse sessionid polos %3A",
+    igmod.parse_session_input("123%3Aabcdef%3A12")
+    == {"sessionid": "123:abcdef:12"})
+cek("parse cookie string lengkap",
+    igmod.parse_session_input(
+        "mid=m1; sessionid=123%3Aabc%3A1; ds_user_id=123")
+    == {"mid": "m1", "sessionid": "123:abc:1",
+        "ds_user_id": "123"})
+_out_sid = json.loads(igmod.login_sessionid(
+    "dummy", "YukiZaraValentina497.json", "{}"))
+cek("sessionid nama file ditolak, tidak bocor di error",
+    _out_sid["ok"] is False
+    and "YukiZaraValentina497.json" not in _out_sid["error"])
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account({
+        "nama": "sidMati1", "sessionid": "sesi-lama",
+        "cookie_token": "token-lama", "cookie_kd": "kd-lama",
+        "cookie_door": "new", "sesi_mati": True,
+        "checkpoint_recheck_at": 9999999999})
+    acc["_rt"] = {"status": "SESI MATI", "target": "-",
+                  "info": "LoginRequired", "jeda_sampai": 0,
+                  "macet_count": 0}
+    st.accounts.append(acc)
+    st.save()
+    mulai = []
+    SID_RAHASIA = "777:rahasia-sessionid-dummy:12"
+
+    class FakeEngineSid:
+        store = st
+
+        def start_account(self, nama):
+            mulai.append(nama)
+            return f"{nama} mulai jalan."
+
+        def pasang_cookie(self, a, cookie):
+            raise AssertionError(
+                "cookie kosong tidak boleh dipasang")
+
+    _asli_login_sid = dash.ig.login_sessionid_account
+    dash.ig.login_sessionid_account = lambda u, raw, a, proxy=None: {
+        "ok": True, "username": u,
+        "settings": {"authorization_data":
+                     {"sessionid": "sesi-sid-baru"}},
+        "sessionid": "sesi-sid-baru", "ds_user_id": "777",
+        "csrftoken": "csrf-sid", "auth_token": "", "mid": "mid-sid"}
+    try:
+        msg = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidMati1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        cek("sessionid perbaiki: cookie lama tetap + auto jalan",
+            acc["cookie_token"] == "token-lama"
+            and acc["cookie_kd"] == "kd-lama"
+            and acc["sessionid"] == "sesi-sid-baru"
+            and acc["sesi_mati"] is False
+            and acc["checkpoint_recheck_at"] == 0
+            and acc["_rt"]["status"] == "antri"
+            and mulai == ["sidMati1"]
+            and "terverifikasi hidup" in msg
+            and "cookie pr.social lama tetap dipakai" in msg)
+        msg2 = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidBaru1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        baru = st.find("sidBaru1")
+        cek("sessionid akun baru tanpa cookie: BELUM COOKIE",
+            baru is not None and "BELUM COOKIE" in msg2
+            and eng.account_state(baru) != "LENGKAP")
+        dash.ig.login_sessionid_account = \
+            lambda u, raw, a, proxy=None: {
+                "ok": False,
+                "error": "AssertionError: Invalid sessionid | "
+                         "Sessionid ditolak"}
+        msg3 = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidGagal1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        cek("sessionid gagal: akun baru tidak tertinggal",
+            st.find("sidGagal1") is None and "GAGAL" in msg3)
+        msg4 = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidMati1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        cek("sessionid gagal: sesi lama tidak ditimpa",
+            acc["sessionid"] == "sesi-sid-baru" and "GAGAL" in msg4)
+    finally:
+        dash.ig.login_sessionid_account = _asli_login_sid
+    cek("sessionid tidak bocor ke pesan/Riwayat",
+        SID_RAHASIA not in (msg + msg2 + msg3 + msg4)
+        and all(SID_RAHASIA not in t for _, t in dash.EVENTS))
+cek("UI Tambah/Perbaiki via Sessionid kolom tersembunyi",
+    "Tambah / Perbaiki Akun via Sessionid" in dash.DASH_HTML
+    and 'id="sessionid_box"' in dash.DASH_HTML
+    and 'id="sid_input" type="password"' in dash.DASH_HTML
+    and "LOGIN SESSIONID" in dash.DASH_HTML
+    and "tambahSessionid" in dash.DASH_HTML
+    and "/api/sessionid" in dash.DASH_HTML)
+
 cek("UI tab + list ringkas + cari/filter + expand",
     all(t in dash.DASH_HTML for t in
         ["tab-akun", "tab-logwd", "tab-riwayat", "tab-setting",

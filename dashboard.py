@@ -357,6 +357,30 @@ saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit
 <button class="save" id="t_btn" onclick="tambahAkun()"
 style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
 </div>
+<div class="settings" id="sessionid_box"><h2>Tambah / Perbaiki Akun via Sessionid</h2>
+<p class="sub" style="margin:0 0 10px">Dari Ig Hub/browser yang
+sudah login, tanpa password. Buat akun baru dan buat memperbaiki
+akun SESI MATI / checkpoint yang sudah lepas: tempel sessionid
+baru, cookie pr.social lama tetap dipakai (kolom cookie
+kosongkan saja). Sesudah berhasil, akun otomatis coba jalan lagi.
+Jangan jalankan akun yang sama di HP dan VPS bersamaan.</p>
+<label>Username IG (tanpa @)<input id="sid_user" autocomplete="off">
+</label>
+<label style="margin-top:10px">Sessionid / cookie string lengkap
+(kolom tersembunyi)
+<input id="sid_input" type="password" autocomplete="new-password"
+placeholder="Tempel &lt;&lt;&lt;SESSIONID&gt;&gt;&gt; di sini"></label>
+<label style="margin-top:10px">Cookie layanan OPSIONAL (JSON
+cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki akun
+lama, cookie lama tetap dipakai; akun baru tanpa cookie jadi
+BELUM COOKIE)
+<textarea id="sid_cookie"></textarea></label>
+<p class="warn">Sessionid itu akses login akun. Kolomnya
+tersembunyi, isinya tidak disimpan mentah dan tidak dicatat.
+Jangan dikirim ke siapa pun, jangan login beruntun.</p>
+<button class="save" id="sid_btn" onclick="tambahSessionid()"
+style="background:#2EE6A8;color:#05231A">LOGIN SESSIONID</button>
+</div>
 <div class="settings" id="import_sesi_box"><h2>Import Sesi (instagrapi JSON)</h2>
 <p class="sub" style="margin:0 0 10px">Buat akun baru dan buat
 memperbaiki akun SESI MATI / IG terblokir: cukup import session IG
@@ -696,6 +720,17 @@ async function tambahAkun(){
  await post("/api/tambah",body);
  btn.disabled=false;btn.textContent="LOGIN + TAMBAH AKUN";
 }
+async function tambahSessionid(){
+ const btn=document.getElementById("sid_btn");
+ btn.disabled=true;btn.textContent="LOGIN SESSIONID... tunggu";
+ const body={username:document.getElementById("sid_user").value.trim(),
+  sessionid:document.getElementById("sid_input").value.trim(),
+  cookie:document.getElementById("sid_cookie").value.trim()};
+ document.getElementById("sid_input").value="";
+ document.getElementById("sid_cookie").value="";
+ await post("/api/sessionid",body);
+ btn.disabled=false;btn.textContent="LOGIN SESSIONID";
+}
 function sesiFileDipilih(inp){
  const f=inp.files[0];if(!f)return;
  document.getElementById("i_user").value=
@@ -703,15 +738,18 @@ function sesiFileDipilih(inp){
 }
 function perbaikiSesi(nama){
  showTab("setting");
+ document.getElementById("sid_user").value=nama;
+ document.getElementById("sid_cookie").value="";
  document.getElementById("i_user").value=nama;
  document.getElementById("i_cookie").value="";
  document.getElementById("msg").textContent=
-  "Perbaiki sesi "+nama+": pilih file session IG baru (atau tempel "+
-  "JSON-nya), cookie kosongkan saja biar cookie pr.social lama "+
-  "tetap dipakai, lalu tekan IMPORT SESI. Akun otomatis coba lagi.";
- document.getElementById("import_sesi_box")
+  "Perbaiki sesi "+nama+": tempel sessionid baru dari Ig Hub, "+
+  "cookie kosongkan saja biar cookie pr.social lama tetap dipakai, "+
+  "lalu tekan LOGIN SESSIONID. (Atau import file session JSON di "+
+  "kotak bawahnya.) Akun otomatis coba lagi.";
+ document.getElementById("sessionid_box")
   .scrollIntoView({behavior:"smooth",block:"start"});
- setTimeout(()=>document.getElementById("i_file").focus(),400);
+ setTimeout(()=>document.getElementById("sid_input").focus(),400);
 }
 async function importSesi(){
  const btn=document.getElementById("i_btn");
@@ -978,6 +1016,9 @@ def make_handler(engine, password):
                 self._json(200, {"message": tes_proxy(engine)})
             elif path == "/api/tambah":
                 self._json(200, {"message": tambah_akun(engine, body)})
+            elif path == "/api/sessionid":
+                self._json(200,
+                           {"message": tambah_sessionid(engine, body)})
             elif path == "/api/import-sesi":
                 self._json(200, {"message": import_sesi(engine, body)})
             elif path == "/api/cookie":
@@ -1098,6 +1139,83 @@ def tambah_akun(engine, body):
     else:
         msg = (f"Login OK, {a['nama']} BELUM COOKIE. Tekan tombol "
                "Pasang/Ganti Cookie di kartunya.")
+    record_event(msg)
+    return msg
+
+
+def tambah_sessionid(engine, body):
+    """Tambah/perbaiki akun via sessionid (Ig Hub/browser), tanpa
+    password. Sessionid dipakai sesaat buat verifikasi, tidak
+    pernah dicatat/ditampilkan; error sudah di-scrub di ig.py.
+    Akun lama: cookie pr.social kosong = cookie lama dipertahankan.
+    Akun baru tanpa cookie = BELUM COOKIE. Gagal = tidak ada akun
+    kosong tertinggal, sesi lama tidak ditimpa."""
+    username = (body.get("username") or "").strip().lstrip("@")
+    raw = (body.get("sessionid") or "").strip()
+    cookie = (body.get("cookie") or "").strip()
+    if not username:
+        return "Isi username IG dulu."
+    if not raw:
+        return ("Tempel sessionid / cookie string lengkap dulu "
+                "(dari Ig Hub yang sudah login).")
+    store = engine.store
+    a = store.find(username)
+    akun_lama = a is not None
+    was_sesi_mati = bool(a and (a.get("sesi_mati")
+                         or (a.get("_rt") or {}).get("status")
+                         == "SESI MATI"))
+    was_enabled = bool(a and a.get("enabled", True) is not False)
+    if a is None:
+        # Belum dimasukkan ke store: kalau gagal, tidak ada akun
+        # kosong tertinggal.
+        a = eng.normalize_account({"nama": username})
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+    out = ig.login_sessionid_account(
+        username, raw, a,
+        proxy=eng.proxy_url(store.settings, username,
+                            a.get("proxy_salt", 0)))
+    raw = ""
+    if not out.get("ok"):
+        msg = ("Login sessionid GAGAL: "
+               + str(out.get("error"))[:400])
+        record_event(f"[{username}] {msg}")
+        return msg
+    if not akun_lama:
+        store.accounts.append(a)
+    a["settings"] = out.get("settings") or a["settings"]
+    a["sessionid"] = out.get("sessionid") or a["sessionid"]
+    a["ds_user_id"] = out.get("ds_user_id") or a["ds_user_id"]
+    a["csrftoken"] = out.get("csrftoken") or a.get("csrftoken", "")
+    a["auth_token"] = out.get("auth_token") or a.get("auth_token", "")
+    a["mid"] = out.get("mid") or a.get("mid", "")
+    a["sesi_mati"] = False
+    a["checkpoint_info"] = ""
+    a["checkpoint_recheck_at"] = 0
+    rt = a.setdefault("_rt", {"status": "antri", "target": "-",
+                              "info": "", "jeda_sampai": 0,
+                              "macet_count": 0})
+    if rt.get("status") in ("SESI MATI", "STOP", "ERROR", "macet"):
+        rt.update(status="antri", info="", macet_count=0,
+                  jeda_sampai=0)
+    store.save()
+    # Cookie kosong = cookie pr.social lama dipertahankan apa
+    # adanya; hanya cookie terisi yang dipasang.
+    if cookie:
+        hasil = engine.pasang_cookie(a, cookie)
+        msg = (f"OK sesi @{a['nama']} terverifikasi hidup. "
+               f"{hasil}")
+    elif eng.account_state(a) == "LENGKAP":
+        msg = (f"OK sesi @{a['nama']} terverifikasi hidup, cookie "
+               "pr.social lama tetap dipakai, status LENGKAP.")
+    else:
+        msg = (f"OK sesi @{a['nama']} terverifikasi hidup, status "
+               "BELUM COOKIE. Pasangkan cookie pr.social di kartu "
+               "akunnya.")
+    if eng.account_state(a) == "LENGKAP" and \
+            (was_sesi_mati or was_enabled or akun_lama):
+        hasil_jalan = engine.start_account(a["nama"])
+        msg += f" Otomatis coba lagi: {hasil_jalan}"
     record_event(msg)
     return msg
 
