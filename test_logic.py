@@ -1001,17 +1001,23 @@ cek("UI Tambah/Perbaiki via Sessionid kolom tersembunyi",
     and "tambahSessionid" in dash.DASH_HTML
     and "/api/sessionid" in dash.DASH_HTML)
 
-cek("UI tab + list ringkas + cari/filter + expand",
+cek("UI mockup bersih: hero/alert/stats/tabs/kartu/setting",
     all(t in dash.DASH_HTML for t in
-        ["tab-akun", "tab-logwd", "tab-riwayat", "tab-setting",
-         "akun_search", "akunFilter", "toggleAkun", "expandedAkun",
-         "stickyhead", "Sesi Mati", "renderAccounts",
+        ["tab-akun", "tab-feedback", "tab-suspend", "tab-logwd",
+         "tab-riwayat", "tab-setting", "akun_search", "akunFilter",
+         "akunSort", "toggleAkun", "expandedAkun", "Sesi Mati",
+         "renderAccounts", "renderFeedback", "renderSuspend",
          ".tabpanel{display:none!important}",
-         "#cards{display:flex!important;flex-direction:column",
-         "TOTAL SALDO", "rowq", "stopcard"])
+         "#cards{display:grid;grid-template-columns:repeat(2,1fr)",
+         "TOTAL SALDO", "fb_alert", "susp_alert", "actionState",
+         "segmented", "setMethod", "method-password",
+         "meta-grid", "Antrean Q", "Sisa target", "stopcard",
+         "JALANKAN SEMUA", "JALANKAN ULANG", "GANTI IP",
+         "LOGIN SESSIONID", "IMPORT SESI", "EXPORT SEMUA AKUN",
+         "TES PROXY", "SIMPAN SETTING", "EXPORT LOG WD"])
     and ".tabs{" not in dash.LOGIN_HTML
-    and "repeat(3,1fr)" not in dash.DASH_HTML
-    and "repeat(2,1fr)" not in dash.DASH_HTML)
+    and "akun_contoh" not in dash.DASH_HTML
+    and "Download HTML" not in dash.DASH_HTML)
 cek("stats id span valid, tidak ada teks literal id=",
     all(f'<span id="st_{k}">0</span>' in dash.DASH_HTML
         for k in ["aktif","jeda","stop","macet","wd"])

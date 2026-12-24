@@ -110,30 +110,25 @@ def status_dict(engine):
 LOGIN_HTML = """<!doctype html><html lang="id"><head>
 <meta charset="utf-8"><meta name="viewport"
 content="width=device-width,initial-scale=1">
-<title>Panel Tugas - Login</title><style>*{box-sizing:border-box}body{margin:0;color:#F2F6FA;
+<title>Panel Tugas - Login</title><style>*{box-sizing:border-box}body{margin:0;color:#edf2f7;
 font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;
 justify-content:center;min-height:100vh;padding:16px;
-background:radial-gradient(900px 500px at 15% -10%,rgba(46,230,168,.22),transparent 60%),
-radial-gradient(800px 500px at 110% 110%,rgba(63,120,255,.25),transparent 60%),
-linear-gradient(160deg,#0A1120,#070B12 55%,#0B1524)}
-.card{background:rgba(18,26,38,.72);backdrop-filter:blur(14px);
-border:1px solid rgba(255,255,255,.09);border-radius:24px;
+background:radial-gradient(900px 420px at 85% -120px,rgba(52,211,153,.10),transparent 60%),#0d1117}
+.card{background:#151b25;border:1px solid #273142;border-radius:18px;
 padding:32px 28px;width:min(92vw,380px);
 box-shadow:0 24px 60px rgba(0,0,0,.5)}
 .logo{width:54px;height:54px;border-radius:16px;display:flex;
 align-items:center;justify-content:center;font-size:26px;font-weight:900;
-color:#05231A;background:linear-gradient(135deg,#2EE6A8,#37C8E6);
-box-shadow:0 10px 26px rgba(46,230,168,.35);margin-bottom:16px}
-h1{margin:0 0 4px;font-size:28px;letter-spacing:-.5px}.sub{color:#93A4B8;margin:0 0 20px;
+color:#34d399;background:#0d2b21;border:1px solid rgba(52,211,153,.35);margin-bottom:16px}
+h1{margin:0 0 4px;font-size:28px;letter-spacing:-.5px}.sub{color:#9aa8ba;margin:0 0 20px;
 font-size:14px}
-input{width:100%;padding:14px;border-radius:14px;border:1px solid
-rgba(255,255,255,.1);background:rgba(10,17,28,.8);color:#F2F6FA;font-size:16px;outline:none}
+input{width:100%;padding:14px;border-radius:14px;border:1px solid #273142;background:#11161f;color:#edf2f7;font-size:16px;outline:none}
 input:focus{border-color:#2EE6A8;box-shadow:0 0 0 3px rgba(46,230,168,.18)}
 button{width:100%;margin-top:14px;padding:14px;border:0;cursor:pointer;
-border-radius:14px;background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;font-size:16px;
+border-radius:11px;background:#34d399;color:#06281c;font-size:16px;
 font-weight:800;box-shadow:0 10px 24px rgba(46,230,168,.28)}
 button:active{transform:scale(.98)}
-.err{color:#FF7A7A;font-size:14px;margin:12px 0 0}
+.err{color:#fb7185;font-size:14px;margin:12px 0 0}
 </style></head><body><form class="card" method="post" action="/login">
 <div class="logo">P</div>
 <h1>Panel Tugas</h1><p class="sub">Masukkan password dashboard</p>
@@ -144,384 +139,342 @@ __ERR__
 </form></body></html>"""
 
 DASH_HTML = """<!doctype html><html lang="id"><head>
-<meta charset="utf-8"><meta name="viewport"
-content="width=device-width,initial-scale=1">
-<title>Panel Tugas</title><style>*{box-sizing:border-box}
-body{margin:0;color:#F2F6FA;font-family:system-ui,-apple-system,sans-serif;
-padding:18px 14px 90px;min-height:100vh;
-background:radial-gradient(1000px 520px at 10% -8%,rgba(46,230,168,.18),transparent 60%),
-radial-gradient(900px 560px at 108% 12%,rgba(63,120,255,.20),transparent 60%),
-radial-gradient(700px 500px at 50% 115%,rgba(124,92,214,.14),transparent 60%),
-linear-gradient(165deg,#0A1120,#070B12 55%,#0B1524);background-attachment:fixed}
-.wrap{max-width:1100px;margin:0 auto}
-.hero{background:rgba(18,26,38,.66);backdrop-filter:blur(16px);
-border:1px solid rgba(255,255,255,.09);border-radius:24px;
-padding:20px 22px;margin-bottom:14px;box-shadow:0 20px 50px rgba(0,0,0,.42)}
-.head{display:flex;justify-content:space-between;align-items:center;gap:10px}
-.brand{display:flex;align-items:center;gap:13px;min-width:0}
-.logo{width:48px;height:48px;flex:0 0 48px;border-radius:15px;display:flex;
-align-items:center;justify-content:center;font-size:23px;font-weight:900;
-color:#05231A;background:linear-gradient(135deg,#2EE6A8,#37C8E6);
-box-shadow:0 10px 24px rgba(46,230,168,.32)}
-h1{margin:0;font-size:27px;letter-spacing:-.5px;line-height:1.1}
-.clock{color:#93A4B8;font-size:13px;margin-top:2px}
-.pill{border:1px solid rgba(46,230,168,.55);color:#2EE6A8;border-radius:999px;
-padding:7px 15px;font-size:13px;font-weight:800;white-space:nowrap;
-background:rgba(46,230,168,.1);box-shadow:0 0 18px rgba(46,230,168,.15)}
-.pill.off{border-color:rgba(255,255,255,.18);color:#93A4B8;background:rgba(255,255,255,.04);box-shadow:none}
-.totalrow{display:flex;align-items:flex-end;gap:14px;margin-top:16px;flex-wrap:wrap}
-.totalbal{font-size:40px;font-weight:900;letter-spacing:-1px;line-height:1;
-background:linear-gradient(92deg,#2EE6A8,#37C8E6);-webkit-background-clip:text;
-background-clip:text;color:transparent}
-.totallabel{color:#93A4B8;font-size:13px;padding-bottom:5px}
-.sub{color:#93A4B8;margin:6px 0 0;font-size:14px}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:0 0 14px}
-.stat{background:rgba(18,26,38,.66);backdrop-filter:blur(14px);
-border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:13px 8px;
-text-align:center;box-shadow:0 12px 30px rgba(0,0,0,.32)}
-.stat b{display:block;font-size:23px;font-weight:900;line-height:1.1}
-.stat span{color:#93A4B8;font-size:11px;font-weight:700;letter-spacing:.4px}
-.stat.mint b{color:#2EE6A8}.stat.amber b{color:#FFC24B}
-.stat.red b{color:#FF7A7A}.stat.blue b{color:#5EB1F2}.stat.gold b{color:#FFD166}
-.controls{display:flex;gap:10px;margin:0 0 14px}
-.controls button{flex:1;padding:15px 0;border:0;border-radius:16px;
-font-size:15px;font-weight:800;cursor:pointer;transition:transform .08s,filter .15s}
-.controls button:hover{filter:brightness(1.08)}
-.controls button:active{transform:scale(.97)}
-.jalan{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;
-box-shadow:0 12px 28px rgba(46,230,168,.28)}
-.cek{background:rgba(38,50,66,.85);color:#F2F6FA;border:1px solid rgba(255,255,255,.09)!important}
-.stop{background:rgba(255,90,90,.13);color:#FF7A7A;border:1px solid rgba(255,90,90,.3)!important}
-.card{background:rgba(18,26,38,.68);backdrop-filter:blur(14px);
-border:1px solid rgba(255,255,255,.08);border-radius:20px;
-padding:16px;margin:0 0 12px;box-shadow:0 14px 34px rgba(0,0,0,.34);
-transition:border-color .2s,transform .15s}
-.card:hover{transform:translateY(-2px)}
-.card.active{border-color:rgba(46,230,168,.45);
-box-shadow:0 14px 34px rgba(0,0,0,.34),0 0 0 1px rgba(46,230,168,.12),0 8px 26px rgba(46,230,168,.1)}
-.card.off{opacity:.52}
-.card.wdready{border-color:rgba(255,209,102,.5)}
-.row{display:flex;align-items:center;gap:12px}
-.avatar{width:52px;height:52px;border-radius:16px;flex:0 0 52px;
-display:flex;align-items:center;justify-content:center;font-size:22px;
-font-weight:800;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
-.name{font-weight:700;font-size:16px;word-break:break-all;flex:1}
-.st{border-radius:999px;padding:5px 12px;font-size:12px;font-weight:800;
-background:rgba(255,255,255,.07);color:#93A4B8;white-space:nowrap;
-border:1px solid rgba(255,255,255,.09)}
-.st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B;background:rgba(255,194,75,.12);border-color:rgba(255,194,75,.35)}
-.st.follow,.st.like,.st.kerja,.st.login{color:#2EE6A8;background:rgba(46,230,168,.12);border-color:rgba(46,230,168,.4)}
-.st.antri{color:#5EB1F2;background:rgba(94,177,242,.12);border-color:rgba(94,177,242,.35)}
-.st.macet,.st.STOP,.st.ERROR,.st.SESI,.st.FEEDBACK{color:#FF7A7A;background:rgba(255,90,90,.13);border-color:rgba(255,90,90,.38)}
-.st.SUSPEND{color:#FFB84D;background:rgba(255,184,77,.13);border-color:rgba(255,184,77,.42)}
-.ulang{background:rgba(94,177,242,.16);color:#5EB1F2;border:1px solid rgba(94,177,242,.4)!important}
-.card.suspendcard{border-color:rgba(255,184,77,.55);background:linear-gradient(180deg,rgba(255,184,77,.08),rgba(18,26,38,.68))}
-.tabs{overflow-x:auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tabs button{white-space:nowrap}
-@media(max-width:560px){.stats{grid-template-columns:repeat(5,1fr);gap:6px}.stat{padding:9px 2px;border-radius:13px}.stat b{font-size:17px}.stat span{font-size:9px}.controls{gap:6px;padding:8px}.controls button{font-size:12px;padding:12px 0}.card{padding:12px;margin-bottom:9px;border-radius:16px}.avatar{width:44px;height:44px;flex-basis:44px;border-radius:13px;font-size:19px}}
-.st.dimatikan{color:#93A4B8}
-.sesibadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:.5px;color:#fff;background:linear-gradient(135deg,#E5484D,#B4232A);box-shadow:0 6px 16px rgba(229,72,77,.35)}
-.card.sesimati{border-color:rgba(229,72,77,.55)}
-.cardbtns .repair{background:linear-gradient(135deg,#FFD166,#FFB84D);color:#2A1D00;border:0}
-.wdbadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;
-font-size:11px;font-weight:900;letter-spacing:.5px;color:#2A1D00;
-background:linear-gradient(135deg,#FFD166,#FFB84D);
-box-shadow:0 6px 16px rgba(255,209,102,.3)}
-.bar{height:7px;background:rgba(255,255,255,.08);border-radius:99px;margin:12px 0 4px;overflow:hidden}
-.bar i{display:block;height:100%;border-radius:99px;
-background:linear-gradient(90deg,#2EE6A8,#37C8E6);transition:width .6s ease}
-.prog{text-align:right;color:#93A4B8;font-size:13px;font-weight:700}
-.meta{color:#A9BACD;font-size:14px;margin-top:6px}
-.meta .bal{color:#2EE6A8;font-weight:800}
-.target{color:#2EE6A8;font-size:14px;margin-top:4px;word-break:break-all}
-.info{color:#FF9A9A;font-size:14px;margin-top:6px;word-break:break-all;
-background:rgba(255,90,90,.08);border:1px solid rgba(255,90,90,.18);
-border-radius:11px;padding:7px 10px}
-.settings{background:rgba(18,26,38,.66);backdrop-filter:blur(14px);
-border:1px solid rgba(255,255,255,.08);border-radius:20px;padding:18px;
-margin-top:16px;box-shadow:0 14px 34px rgba(0,0,0,.32)}
-.settings h2{margin:0 0 12px;font-size:17px;letter-spacing:-.2px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-label{color:#93A4B8;font-size:13px;display:block}
-input,textarea{width:100%;margin-top:5px;padding:11px;border-radius:12px;
-border:1px solid rgba(255,255,255,.1);background:rgba(10,17,28,.78);
-color:#F2F6FA;font-size:16px;outline:none}
-textarea{font-size:14px;min-height:70px}
-input:focus,textarea:focus{border-color:#2EE6A8;box-shadow:0 0 0 3px rgba(46,230,168,.16)}
-input[type=checkbox]{width:20px;height:20px;accent-color:#2EE6A8;margin:0}
-.save{width:100%;margin-top:12px;padding:13px;border:0;cursor:pointer;
-border-radius:13px;background:rgba(38,50,66,.9);color:#F2F6FA;font-weight:800;
-transition:filter .15s,transform .08s}
-.save:hover{filter:brightness(1.12)}.save:active{transform:scale(.98)}
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark"><title>Panel Tugas</title><style>
+:root{--bg:#0d1117;--bg2:#11161f;--panel:#151b25;--panel2:#1a212e;--panel3:#202938;--line:#273142;--line2:#323f55;--text:#edf2f7;--muted:#9aa8ba;--faint:#6f7f95;--mint:#34d399;--mint-dark:#0d2b21;--mint-ink:#06281c;--amber:#fbbf24;--amber-bg:#2b2110;--red:#fb7185;--red-bg:#2d1620;--blue:#60a5fa;--blue-bg:#14253d;--orange:#fb923c;--orange-bg:#2c1c0e;--radius:14px;--shadow:0 18px 50px rgba(0,0,0,.28)}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:radial-gradient(900px 420px at 85% -120px,rgba(52,211,153,.10),transparent 60%),var(--bg);color:var(--text);font-family:"Avenir Next","Segoe UI",system-ui,-apple-system,BlinkMacSystemFont,sans-serif;font-size:15px;line-height:1.5;padding:0 0 112px}
+button,input,select,textarea{font:inherit}button{cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+.wrap{max-width:1180px;margin:0 auto;padding:22px 18px 10px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-mark{width:42px;height:42px;border-radius:12px;flex:0 0 auto;display:grid;place-items:center;background:var(--mint-dark);border:1px solid rgba(52,211,153,.35);color:var(--mint);font-weight:800}
+.brand h1{font-size:19px;line-height:1.2;margin:0}.brand p{margin:2px 0 0;color:var(--muted);font-size:13px}
+.clock{color:var(--faint);font-size:12.5px;margin-top:1px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:8px 13px;border-radius:999px;background:var(--mint-dark);border:1px solid rgba(52,211,153,.35);color:#a7f3d0;font-size:13px;font-weight:600;white-space:nowrap}
+.pill.off{background:var(--amber-bg);border-color:rgba(251,191,36,.4);color:#fde68a}
+.hero{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:var(--shadow)}
+.hero-grid{display:grid;grid-template-columns:1.35fr 1fr;gap:22px;align-items:end}
+.eyebrow{color:var(--muted);font-size:13px;font-weight:600;margin:0 0 6px}
+.totalbal{font-size:clamp(38px,6vw,54px);line-height:1.02;font-weight:750;letter-spacing:-.03em;margin:0;font-variant-numeric:tabular-nums}
+.sub{color:var(--muted);margin:10px 0 0;font-size:14px}
+.hero-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.btn{min-height:42px;padding:10px 16px;border-radius:11px;border:1px solid var(--line2);background:var(--panel3);color:var(--text);font-weight:650;font-size:14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none}
+.btn:hover{background:#263248}.btn.primary{background:var(--mint);border-color:var(--mint);color:var(--mint-ink)}
+.btn.danger{background:transparent;border-color:rgba(251,113,133,.5);color:#fda4af}
+.btn.small{min-height:36px;padding:7px 12px;font-size:13px;border-radius:9px}
+.alert{margin-top:18px;display:none;gap:13px;align-items:flex-start;background:var(--amber-bg);border:1px solid rgba(251,191,36,.38);border-radius:var(--radius);padding:15px 16px}
+.alert.show{display:flex}.alert.suspendalert{background:var(--orange-bg);border-color:rgba(251,146,60,.42)}
+.alert h2{font-size:15px;margin:0 0 2px}.alert p{margin:0;color:#e7d9b8;font-size:13.5px}.alert .btn{margin-left:auto;flex:0 0 auto}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-top:14px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:15px 16px;text-align:left;color:var(--text);width:100%}
+.stat:hover{border-color:var(--line2);background:var(--panel2)}
+.stat .k{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;font-weight:600}
+.stat b{display:block;font-size:29px;font-weight:750;line-height:1.15;margin-top:4px}
+.stat .d{display:block;color:var(--faint);font-size:12.5px;margin-top:2px}
+.dotc{width:8px;height:8px;border-radius:50%;flex:0 0 auto;display:inline-block}
+#msg{color:#a7f3d0;font-size:14px;min-height:20px;margin:12px 2px 0;font-weight:600}
+.tabs{position:sticky;top:0;z-index:30;margin:20px -18px 0;padding:10px 18px;background:rgba(13,17,23,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.tabs-inner{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;max-width:1144px;margin:0 auto}
+.tabs button{min-height:44px;border:1px solid transparent;background:transparent;color:var(--muted);border-radius:11px;font-weight:650;font-size:14px;padding:8px 6px;display:flex;align-items:center;justify-content:center;gap:7px}
+.tabs button:hover{color:var(--text);background:var(--panel2)}
+.tabs button.on{background:var(--panel3);color:var(--text);border-color:var(--line2)}
+.tabs .count{font-size:11.5px;font-weight:700;padding:1px 7px;border-radius:999px;background:var(--amber-bg);color:var(--amber);border:1px solid rgba(251,191,36,.35)}
+.tabs .count:empty{display:none}
+.tabpanel{display:none!important}.tabpanel{padding-top:20px}.tabpanel.on{display:block!important}
+.panel-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:14px;flex-wrap:wrap}
+.panel-head h2{font-size:21px;margin:0}.panel-head p{margin:3px 0 0;color:var(--muted);font-size:13.5px}
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.searchbar{position:relative;flex:1 1 240px;max-width:420px}
+.searchbar input,.toolbar select{width:100%;min-height:42px;background:var(--panel);border:1px solid var(--line);border-radius:11px;color:var(--text);padding:10px 13px;font-size:14px}
+.toolbar select{width:auto;min-width:170px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chips button{min-height:38px;padding:7px 13px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:13px;font-weight:650;display:inline-flex;align-items:center;gap:6px}
+.chips button.on{background:var(--mint-dark);border-color:rgba(52,211,153,.45);color:#a7f3d0}
+#cards{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+.card:hover{border-color:var(--line2)}
+#cards .card{cursor:pointer}.card.off{opacity:.55}
+.card.wdready{border-color:rgba(96,165,250,.5)}
+.card.sesimati,.card.stopcard{border-color:rgba(251,113,133,.5)}
+.card.suspendcard{border-color:rgba(251,146,60,.55)}
+.row{display:flex;align-items:flex-start;gap:12px}
+.avatar{width:40px;height:40px;border-radius:50%;flex:0 0 auto;display:grid;place-items:center;background:var(--panel3);border:1px solid var(--line2);color:#c7d2e0;font-size:15px;font-weight:750}
+.rowmain{min-width:0;flex:1}.nameline{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.name{font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.rowmeta{color:var(--faint);font-size:12.5px;margin-top:1px}
+.rowbal{text-align:right;flex:0 0 auto;font-weight:750;font-size:16px;font-variant-numeric:tabular-nums}
+.rowbal small{display:block;color:var(--faint);font-size:11.5px;font-weight:500}
+.chev{color:var(--faint);transition:transform .2s}.card.open .chev{transform:rotate(90deg)}
+.st{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;border:1px solid var(--line2);background:#1d2532;color:#b7c2d2;white-space:nowrap}
+.st.jeda,.st.cooldown,.st.nunggu,.st.penuh,.st.FEEDBACK{background:var(--amber-bg);border-color:rgba(251,191,36,.4);color:#fde68a}
+.st.follow,.st.like,.st.kerja,.st.login,.st.antri{background:var(--mint-dark);border-color:rgba(52,211,153,.4);color:#a7f3d0}
+.st.macet,.st.STOP,.st.ERROR,.st.SESI{background:var(--red-bg);border-color:rgba(251,113,133,.4);color:#fecdd3}
+.st.SUSPEND{background:var(--orange-bg);border-color:rgba(251,146,60,.45);color:#fed7aa}
+.progress-row{display:flex;justify-content:space-between;gap:10px;margin:15px 0 7px;font-size:13px;color:var(--muted)}
+.bar{height:8px;border-radius:999px;background:#232d3d;overflow:hidden}.bar i{display:block;height:100%;border-radius:999px;background:var(--mint);transition:width .6s}
+.meta-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
+.meta{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+.meta .k{color:var(--faint);font-size:11.5px;font-weight:600}.meta .v{font-size:14px;font-weight:700;margin-top:1px}
+.detail{margin-top:14px;cursor:default}
+.target{color:var(--muted);font-size:13.5px;margin-top:6px;word-break:break-word}.target b{color:var(--text)}
+.info{color:#fecdd3;font-size:13.5px;margin-top:8px;word-break:break-word;background:var(--red-bg);border:1px solid rgba(251,113,133,.3);border-radius:11px;padding:9px 11px}
+.sesibadge,.wdbadge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:800;margin-right:6px}
+.sesibadge{background:var(--red-bg);color:#fecdd3;border:1px solid rgba(251,113,133,.45)}
+.wdbadge{background:var(--blue-bg);color:#bfdbfe;border:1px solid rgba(96,165,250,.45)}
+.cardbtns{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+.cardbtns button{flex:1 1 auto;min-height:38px;padding:8px 10px;border-radius:10px;border:1px solid var(--line2);background:var(--panel3);color:var(--text);font-size:13px;font-weight:700}
+.cardbtns .on{background:var(--mint);border-color:var(--mint);color:var(--mint-ink)}
+.cardbtns .repair{background:var(--amber);border-color:var(--amber);color:#2b2110}
+.cardbtns .offbtn,.cardbtns .del{background:transparent;color:#fda4af;border-color:rgba(251,113,133,.4)}
+.empty{grid-column:1/-1;text-align:center;color:var(--muted);padding:38px 18px;border:1px dashed var(--line2);border-radius:var(--radius);background:var(--panel)}
+.summary-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}
+.summary{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+.summary .k{color:var(--muted);font-size:13px;font-weight:600}.summary .v{font-size:24px;font-weight:750;margin-top:3px}.summary .d{color:var(--faint);font-size:12.5px;margin-top:2px}
+#fb_cards,#susp_cards{display:grid;gap:12px}
+.note{display:flex;gap:10px;background:var(--blue-bg);border:1px solid rgba(96,165,250,.32);color:#c9defc;border-radius:11px;padding:12px 14px;font-size:13px;margin-top:14px}
+.note.warn{background:var(--amber-bg);border-color:rgba(251,191,36,.35);color:#f3e3bb}
+.settings{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:19px;margin-bottom:14px;scroll-margin-top:84px}
+.settings h2{margin:0;font-size:16.5px}.settings .desc{margin:4px 0 0;color:var(--muted);font-size:13.5px}
+.setting-nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.setting-nav a{color:var(--muted);text-decoration:none;font-size:13px;font-weight:650;padding:8px 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel)}
+.setting-nav a:hover{color:var(--text);border-color:var(--line2)}
+.segmented{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:5px;margin:16px 0}
+.segmented button{min-height:42px;border:1px solid transparent;background:transparent;color:var(--muted);border-radius:9px;font-weight:700;font-size:13.5px;padding:8px 6px}
+.segmented button[aria-pressed="true"]{background:var(--panel3);color:var(--text);border-color:var(--line2)}
+.method-form{display:none}.method-form.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:13px}
+label{color:#d5dee9;font-size:13px;font-weight:650;display:block}
+input,textarea{width:100%;margin-top:6px;min-height:42px;padding:10px 13px;border-radius:11px;border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:15px;outline:none}
+.settings input,.settings textarea{background:var(--bg2)}
+textarea{min-height:76px;resize:vertical;font-size:13.5px}
+input:focus,textarea:focus{border-color:var(--mint);box-shadow:0 0 0 3px rgba(52,211,153,.15)}
+input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--mint);margin:0}
+.checkrow{display:flex;align-items:center;gap:10px;margin-top:14px}
+.save{width:100%;margin-top:14px;min-height:44px;padding:11px 16px;border-radius:11px;border:1px solid var(--line2);background:var(--panel3);color:var(--text);font-weight:700;cursor:pointer}
+.save.primary{background:var(--mint);border-color:var(--mint);color:var(--mint-ink)}
 .save:disabled{opacity:.55}
-#msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:4px 0 10px;font-weight:600}
-.empty{color:#93A4B8;text-align:center;padding:34px 0;grid-column:1/-1;
-background:rgba(18,26,38,.6);border:1px dashed rgba(255,255,255,.14);border-radius:20px}
-.warn{color:#FFC24B;font-size:13px}
-.cardbtns{display:flex;gap:8px;margin-top:10px}
-.cardbtns button{flex:1;padding:9px 0;border:1px solid rgba(255,255,255,.08);
-border-radius:11px;background:rgba(38,50,66,.8);color:#F2F6FA;font-size:13px;
-font-weight:700;cursor:pointer;transition:filter .15s,transform .08s}
-.cardbtns button:hover{filter:brightness(1.15)}
-.cardbtns button:active{transform:scale(.96)}
-.cardbtns .on{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;border:0}
-.cardbtns .offbtn{background:rgba(255,90,90,.13);color:#FF7A7A;border-color:rgba(255,90,90,.3)}
-.cardbtns .del{background:transparent;color:#FF7A7A;border-color:rgba(255,90,90,.25)}
-.ev{display:flex;gap:10px;align-items:flex-start;color:#A9BACD;font-size:13px;
-padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.06);word-break:break-word}
-.ev:last-child{border-bottom:0}
-.ev .dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;margin-top:5px;
-background:#2EE6A8;box-shadow:0 0 10px rgba(46,230,168,.7)}
-.ev b{color:#5EB1F2;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
-.wdtot{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 12px}
-.wdtot div{flex:1;min-width:130px;background:rgba(255,209,102,.07);
-border:1px solid rgba(255,209,102,.25);border-radius:14px;padding:11px 13px}
-.wdtot b{display:block;font-size:20px;color:#FFD166}
-.wdtot span{color:#93A4B8;font-size:12px;font-weight:700}
-.wdfilter{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
-.wdfilter button{padding:8px 13px;border-radius:999px;cursor:pointer;
-border:1px solid rgba(255,255,255,.12);background:rgba(38,50,66,.8);
-color:#A9BACD;font-size:13px;font-weight:700}
-.wdfilter button.on{background:linear-gradient(135deg,#FFD166,#FFB84D);
-color:#2A1D00;border:0}
-.wdrow{display:flex;gap:10px;align-items:flex-start;color:#A9BACD;
-font-size:13px;padding:9px 2px;border-bottom:1px solid rgba(255,255,255,.06);
-word-break:break-word}
-.wdrow:last-child{border-bottom:0}
-.wdrow b{color:#5EB1F2;white-space:nowrap;font-variant-numeric:tabular-nums}
-.wdst{flex:0 0 auto;padding:3px 10px;border-radius:999px;font-size:11px;
-font-weight:900;letter-spacing:.4px}
-.wdst.submitted{color:#05231A;background:#2EE6A8}
-.wdst.repeated{color:#2A1D00;background:#FFD166}
-.wdst.error{color:#FF7A7A;background:rgba(255,90,90,.16)}
-.wdst.skipped{color:#93A4B8;background:rgba(255,255,255,.08)}
-.wdamt{color:#FFD166;font-weight:800;white-space:nowrap}
-@media(max-width:560px){
- .stats{grid-template-columns:repeat(5,1fr);gap:6px}
- .stat{padding:10px 2px;border-radius:14px}.stat b{font-size:18px}
- .stat span{font-size:9px}
- .totalbal{font-size:33px}h1{font-size:23px}
- .controls button{font-size:13px;padding:13px 0}
-}
-@media(min-width:900px){#cards{grid-template-columns:1fr}}
-/* === UI demo: tab + list ringkas full width === */
-.wrap{max-width:760px}
-.hero{padding:18px}
-.brandsub{color:#93A4B8;font-size:13px;margin-top:2px}
-.saldolabel{color:#93A4B8;font-size:12px;font-weight:800;letter-spacing:1.2px;margin-top:16px}
-.totalbal{font-size:46px;color:#fff;background:none;-webkit-text-fill-color:#fff}
-.stats{margin:16px 0 0;gap:0;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:16px;padding:12px 4px}
-.stat{background:none;border:0;box-shadow:none;padding:0 2px;border-radius:0}
-.stat b{font-size:19px}.stat span{font-size:10px}
-.dotc{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:1px}
-.tabs{display:flex;gap:6px;margin:0 0 14px;background:rgba(18,26,38,.8);border:1px solid rgba(255,255,255,.09);border-radius:18px;padding:6px}
-.tabs button{flex:1;padding:12px 2px;border-radius:13px;cursor:pointer;border:0;background:transparent;color:#A9BACD;font-size:14px;font-weight:800}
-.tabs button.on{background:rgba(46,230,168,.16);color:#2EE6A8;box-shadow:inset 0 0 0 1px rgba(46,230,168,.35)}
-.tabpanel{display:none!important}.tabpanel.on{display:block!important}
-.searchbar{margin:0 0 12px}.searchbar input{border-radius:16px;padding:14px 16px;margin:0}
-.chips{display:flex;gap:8px;flex-wrap:nowrap;overflow-x:auto;margin:0 0 14px;padding-bottom:2px;scrollbar-width:none}
-.chips button{flex:0 0 auto;padding:10px 16px;border-radius:999px;cursor:pointer;border:1px solid rgba(255,255,255,.12);background:rgba(18,26,38,.85);color:#D7E2EE;font-size:14px;font-weight:700}
-.chips button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;border:0}
-#cards{display:flex!important;flex-direction:column;gap:10px;grid-template-columns:none!important}
-#cards .card{width:100%;margin:0;padding:14px 16px;border-radius:18px;cursor:pointer;height:auto}
-#cards .card:hover{transform:none}
-#cards .avatar{width:48px;height:48px;flex:0 0 48px;font-size:20px;border-radius:50%}
-#cards .row{gap:12px}
-.rowmain{flex:1;min-width:0}
-.nameline{display:flex;align-items:center;gap:8px;min-width:0}
-#cards .name{font-size:15px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal;flex:0 1 auto}
-.rowmeta{color:#93A4B8;font-size:12px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rowright{text-align:right;flex:0 0 auto}
-.rowq{color:#93A4B8;font-size:13px;font-weight:700;margin-right:10px}
-.rowbal{color:#2EE6A8;font-weight:900;font-size:16px;white-space:nowrap}
-.chev{color:#93A4B8;font-size:16px;flex:0 0 auto;transition:transform .2s}
-.card.open .chev{transform:rotate(90deg)}
-#cards .bar{margin:10px 0 0;height:5px}
-.detail{margin-top:12px;cursor:default}
-#cards .cardbtns{display:flex;flex-wrap:nowrap;gap:8px;margin-top:12px;padding-top:0}
-#cards .cardbtns button{flex:1 1 0;padding:11px 2px;font-size:13px;border-radius:13px;white-space:nowrap}
-.card.stopcard{border-color:rgba(229,72,77,.6);background:linear-gradient(180deg,rgba(229,72,77,.10),rgba(18,26,38,.68))}
-.controls{position:fixed;left:50%;transform:translateX(-50%);bottom:12px;width:min(760px,calc(100vw - 20px));z-index:80;margin:0;background:rgba(10,17,28,.92);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.1);border-radius:20px;padding:10px;box-shadow:0 18px 44px rgba(0,0,0,.55)}
-body{padding-bottom:110px}
-@media(max-width:560px){.tabs button{font-size:12.5px;padding:11px 1px}#cards .name{font-size:13.5px}.rowq{display:none}.totalbal{font-size:38px}}
-</style></head><body><div class="wrap">
-<div class="stickyhead"><div class="hero">
-<div class="head"><div class="brand"><div class="logo">P</div>
-<div><h1>Panel Tugas</h1><div class="brandsub">Kelola &amp; pantau semua akun</div><div class="clock" id="clock">…</div></div></div>
-<span class="pill" id="aktif">…</span></div>
-<div class="saldolabel">TOTAL SALDO</div><div class="totalrow" style="margin-top:4px"><div class="totalbal" id="totalbal">$0.0000</div></div>
-<p class="sub" id="sub">memuat…</p>
-<div class="stats">
-<div class="stat mint"><b><i class="dotc" style="background:#2EE6A8"></i><span id="st_aktif">0</span></b><span>AKTIF</span></div>
-<div class="stat amber"><b><i class="dotc" style="background:#FFC24B"></i><span id="st_jeda">0</span></b><span>JEDA</span></div>
-<div class="stat red"><b><i class="dotc" style="background:#FF7A7A"></i><span id="st_stop">0</span></b><span>STOP</span></div>
-<div class="stat blue"><b><i class="dotc" style="background:#5EB1F2"></i><span id="st_macet">0</span></b><span>MACET</span></div>
-<div class="stat gold"><b><i class="dotc" style="background:#37C8E6"></i><span id="st_wd">0</span></b><span>SIAP WD</span></div>
+.warn{color:#f3e3bb;font-size:13px;background:var(--amber-bg);border:1px solid rgba(251,191,36,.3);border-radius:11px;padding:11px 13px}
+.listcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.ev,.wdrow{display:flex;gap:12px;align-items:flex-start;color:var(--muted);font-size:13.5px;padding:14px 16px;border-top:1px solid var(--line);word-break:break-word}
+.ev:first-child,.wdrow:first-child{border-top:0}
+.ev .dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;margin-top:6px;background:var(--mint)}
+.ev b,.wdrow>b{color:var(--blue);font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
+.wdfilter{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.wdfilter button{min-height:38px;padding:7px 13px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:13px;font-weight:650}
+.wdfilter button.on{background:var(--mint-dark);border-color:rgba(52,211,153,.45);color:#a7f3d0}
+.wdst{flex:0 0 auto;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:800;border:1px solid}
+.wdst.submitted{background:var(--mint-dark);color:#a7f3d0;border-color:rgba(52,211,153,.4)}
+.wdst.repeated{background:var(--amber-bg);color:#fde68a;border-color:rgba(251,191,36,.4)}
+.wdst.error{background:var(--red-bg);color:#fecdd3;border-color:rgba(251,113,133,.4)}
+.wdst.skipped{background:#1d2532;color:#b7c2d2;border-color:var(--line2)}
+.wdamt{color:var(--mint);font-weight:800;white-space:nowrap}
+.controls{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(15,20,28,.94);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:11px 16px calc(11px + env(safe-area-inset-bottom,0px))}
+.controls-inner{max-width:1144px;margin:0 auto;display:flex;gap:10px;align-items:center}
+.action-state{color:var(--muted);font-size:13px;margin-right:auto;min-width:0}.action-state strong{color:var(--text)}
+.controls button{min-height:44px;padding:10px 15px;border-radius:11px;border:1px solid var(--line2);background:var(--panel3);color:var(--text);font-weight:700;font-size:13.5px;white-space:nowrap}
+.controls .jalan{background:var(--mint);border-color:var(--mint);color:var(--mint-ink)}
+.controls .ulang{background:var(--blue-bg);border-color:rgba(96,165,250,.45);color:#bfdbfe}
+.controls .stop{background:transparent;border-color:rgba(251,113,133,.5);color:#fda4af}
+@media(max-width:900px){.hero-grid{grid-template-columns:1fr}.hero-actions{justify-content:flex-start}#cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:620px){.wrap{padding:16px 13px 8px}.brand p{display:none}.hero{padding:18px 16px}.alert{flex-wrap:wrap}.alert .btn{margin-left:0;width:100%}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.tabs{margin-left:-13px;margin-right:-13px;padding-left:13px;padding-right:13px}.tabs-inner{grid-template-columns:repeat(3,1fr)}.tabs button{font-size:13px}.summary-grid{grid-template-columns:1fr}.grid{grid-template-columns:1fr}.toolbar select{flex:1 1 100%}.searchbar{max-width:none}.action-state{display:none}.controls{padding-left:10px;padding-right:10px}.controls-inner{gap:6px}.controls button{flex:1;padding:10px 2px;font-size:11.5px}.meta-grid{gap:8px}.meta{padding:8px}.segmented button{font-size:12px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+</style></head><body>
+<div class="wrap">
+<header class="topbar"><div class="brand"><div class="brand-mark" aria-hidden="true">▦</div>
+<div><h1>Panel Tugas</h1><p>Kelola &amp; pantau semua akun</p><div class="clock" id="clock">…</div></div></div>
+<span class="pill" id="aktif">…</span></header>
+
+<section class="hero" aria-label="Ringkasan saldo">
+<div class="hero-grid"><div>
+<p class="eyebrow">TOTAL SALDO</p>
+<p class="totalbal" id="totalbal">$0.0000</p>
+<p class="sub" id="sub">memuat…</p></div>
+<div class="hero-actions">
+<button class="btn" type="button" onclick="gotoTab('logwd')">Lihat penarikan</button>
+<button class="btn primary" type="button" onclick="gotoTambah()">+ Tambah akun</button>
 </div></div>
-<div class="controls">
-<button class="jalan" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
-<button class="ulang" onclick="control('ulang')">↻ JALANKAN ULANG</button>
-<button class="cek" onclick="control('cek')">CEK</button>
-<button class="stop" onclick="control('stop')">■ STOP SEMUA</button>
-</div>
-<div id="msg"></div></div>
-<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">👤 Akun</button><button data-tab="feedback" onclick="showTab('feedback',this)">🚫 Feedback <span id="fb_count"></span></button><button data-tab="suspend" onclick="showTab('suspend',this)">⛔ Suspend <span id="susp_count"></span></button><button data-tab="logwd" onclick="showTab('logwd',this)">💸 Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">🔔 Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">⚙️ Setting</button></div>
-<div class="tabpanel on" id="tab-akun"><div class="searchbar"><input id="akun_search" placeholder="Cari akun..." autocomplete="off" oninput="akunSearch(this.value)"></div><div class="chips" id="akun_chips"><button class="on" onclick="akunFilter('semua',this)">Semua</button><button onclick="akunFilter('jeda',this)"><i class="dotc" style="background:#FFC24B"></i>Jeda</button><button onclick="akunFilter('stop',this)"><i class="dotc" style="background:#FF7A7A"></i>STOP</button><button onclick="akunFilter('macet',this)"><i class="dotc" style="background:#B18CFF"></i>Macet</button><button onclick="akunFilter('siapwd',this)"><i class="dotc" style="background:#37C8E6"></i>Siap WD</button><button onclick="akunFilter('sesimati',this)">Sesi Mati</button></div><div id="cards"></div></div>
-<div class="tabpanel" id="tab-feedback"><p class="sub">Akun kena FeedbackRequired Instagram: aksi dibekukan, istirahat sampai cooldown selesai, lalu dicek otomatis 1x. Kalau sudah lepas, akun balik sendiri ke tab Akun dan jalan lagi. Kalau masih kena, istirahat lagi lebih lama.</p><div id="fb_cards"></div></div>
-<div class="tabpanel" id="tab-suspend"><p class="sub">Akun kena suspend/checkpoint Instagram: istirahat total, dicek otomatis 1x tiap 1 jam. Kalau sudah lepas, akun balik sendiri ke tab Akun dan jalan lagi. Perbaiki manual di Ig Hub kalau tetap kena.</p><div id="susp_cards"></div></div>
-<div class="tabpanel" id="tab-setting">
-<div class="settings"><h2>Tambah Akun</h2>
-<div class="grid">
-<label>Username IG (tanpa @)<input id="t_user" autocomplete="off">
-</label>
-<label>Password IG<input id="t_pass" type="password"
-autocomplete="new-password"></label>
-</div>
-<label style="margin-top:10px">Kunci TOTP 2FA (kode rahasia
-authenticator, bukan 6 digit; kosongkan kalau tanpa 2FA)
-<input id="t_totp" autocomplete="off"></label>
-<label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
-door/token/kd; boleh kosong, pasang belakangan)
-<textarea id="t_cookie"></textarea></label>
-<p class="warn">Password &amp; kunci TOTP hanya dipakai buat login
-saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit
-(nunggu kode TOTP segar). Jangan login beruntun cepat.</p>
-<button class="save" id="t_btn" onclick="tambahAkun()"
-style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
-</div>
-<div class="settings" id="sessionid_box"><h2>Tambah / Perbaiki Akun via Sessionid</h2>
-<p class="sub" style="margin:0 0 10px">Dari Ig Hub/browser yang
-sudah login, tanpa password. Buat akun baru dan buat memperbaiki
-akun SESI MATI / checkpoint yang sudah lepas: tempel sessionid
-baru, cookie pr.social lama tetap dipakai (kolom cookie
-kosongkan saja). Sesudah berhasil, akun otomatis coba jalan lagi.
-Jangan jalankan akun yang sama di HP dan VPS bersamaan.</p>
-<label>Username IG (tanpa @)<input id="sid_user" autocomplete="off">
-</label>
-<label style="margin-top:10px">Sessionid / cookie string lengkap
-(kolom tersembunyi)
-<input id="sid_input" type="password" autocomplete="new-password"
-placeholder="Tempel &lt;&lt;&lt;SESSIONID&gt;&gt;&gt; di sini"></label>
-<label style="margin-top:10px">Cookie layanan OPSIONAL (JSON
-cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki akun
-lama, cookie lama tetap dipakai; akun baru tanpa cookie jadi
-BELUM COOKIE)
-<textarea id="sid_cookie"></textarea></label>
-<p class="warn">Sessionid itu akses login akun. Kolomnya
-tersembunyi, isinya tidak disimpan mentah dan tidak dicatat.
-Jangan dikirim ke siapa pun, jangan login beruntun.</p>
-<button class="save" id="sid_btn" onclick="tambahSessionid()"
-style="background:#2EE6A8;color:#05231A">LOGIN SESSIONID</button>
-</div>
-<div class="settings" id="import_sesi_box"><h2>Import Sesi (instagrapi JSON)</h2>
-<p class="sub" style="margin:0 0 10px">Buat akun baru dan buat
-memperbaiki akun SESI MATI / IG terblokir: cukup import session IG
-baru, cookie pr.social lama tetap dipakai (kolom cookie kosongkan
-saja). Tanpa login password. Sesudah import, akun otomatis coba
-jalan lagi. Jangan jalankan akun yang sama di HP dan VPS
-bersamaan.</p>
-<label>Username IG (tanpa @; kosongkan saja kalau pilih file,
-otomatis dari nama file)<input id="i_user" autocomplete="off"
-placeholder="otomatis dari nama file .json"></label>
-<label style="margin-top:10px">Tempel isi file session JSON
-<textarea id="i_json" placeholder="tempel session JSON di sini">
-</textarea></label>
-<label style="margin-top:10px">Atau pilih file session .json
-<input id="i_file" type="file" accept=".json,application/json"
-onchange="sesiFileDipilih(this)">
-</label>
-<label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
-door/token/kd; KOSONGKAN kalau memperbaiki sesi mati, cookie lama
-tetap dipakai)
-<textarea id="i_cookie"></textarea></label>
-<p class="warn">File session JSON itu akses login akun. Jangan
-dikirim ke siapa pun, jangan di-screenshot isinya.</p>
-<button class="save" id="i_btn" onclick="importSesi()"
-style="background:#2EE6A8;color:#05231A">IMPORT SESI</button>
-</div>
-<div class="settings"><h2>Backup Semua Akun</h2>
-<p class="warn">File export isinya akses login SEMUA akun.
-Jangan dikirim ke siapa pun. Wallet WD tidak ikut export,
-demi keamanan.</p>
-<button class="save" onclick="exportAkun()">EXPORT SEMUA AKUN
-(download file)</button>
-<label style="margin-top:12px">Import file backup (dari aplikasi
-Panel Tugas / VPS lain)<input id="imp_file" type="file"
-accept=".json,application/json"></label>
-<button class="save" onclick="importAkun()">IMPORT FILE ITU</button>
-</div>
-<div class="settings"><h2>Setting</h2><div class="grid">
-<label>Paralel akun<input id="s_paralel" type="number" min="1" max="50">
-</label>
-<label>Batas per jam<input id="s_max_jam" type="number" min="1"></label>
-<label>Batas per hari<input id="s_max_hari" type="number" min="1">
-</label>
-<label>Jeda antar tugas (menit)<input id="s_jeda_menit" type="number"
-min="1"></label>
-</div>
-<h2 style="margin-top:18px">Proxy Instagram (residential)</h2>
-<p class="sub" style="margin:0 0 10px">IP VPS sering kena
-rate-limit Instagram (429). Proxy sticky per akun: tiap akun dapat
-IP sendiri yang tetap ±60 menit. Hanya trafik Instagram yang lewat
-proxy, layanan tugas tetap langsung. Berlaku mulai akun dijalankan
-berikutnya (stop lalu jalankan lagi akun yang sedang jalan).</p>
-<label style="display:flex;align-items:center;gap:10px">
-<input id="s_proxy_on" type="checkbox" style="width:auto">
-Proxy NYALA</label>
-<div class="grid" style="margin-top:10px">
-<label>Host proxy<input id="s_proxy_host"
-placeholder="gw.dataimpulse.com" autocomplete="off"></label>
-<label>Port proxy<input id="s_proxy_port" type="number" min="1"
-max="65535"></label>
-<label>Username proxy<input id="s_proxy_user" autocomplete="off"
-placeholder="username__cr.id"></label>
-<label>Password proxy<input id="s_proxy_pass" type="password"
-autocomplete="new-password"
-placeholder="isi password proxy"></label>
-</div>
-<p class="warn" id="proxy_pass_note">Password proxy hanya disimpan
-di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak
-mau mengganti yang sudah tersimpan.</p>
-<h2 style="margin-top:18px">Auto WD (USDT BEP20)</h2>
-<p class="sub" style="margin:0 0 10px">Balance akun lewat
-$0.10, panel langsung otomatis withdraw (jumlah dibulatkan
-ke bawah ke sen), tanpa tombol manual. Wallet tujuan diambil
-otomatis dari wallet yang terdaftar di akun pr.social itu
-sendiri, jadi tidak perlu isi apa-apa. Dicek tiap balance
-diperbarui, sesudah tugas, tiap CEK, dan berkala tiap
-5 menit.</p>
-<label style="display:flex;align-items:center;gap:10px">
-<input id="s_wd_auto" type="checkbox" style="width:auto">
-Auto WD NYALA</label>
-<label style="margin-top:10px">Wallet override (OPSIONAL,
-kosong = pakai wallet pr.social tiap akun; isi HAPUS buat
-menghapus override)
-<input id="s_wd_wallet" autocomplete="off"
-placeholder="kosong = wallet pr.social tiap akun"></label>
-<p class="warn" id="wd_wallet_note">Override hanya disimpan di
-server, yang ditampilkan cuma ujungnya, dan tidak ikut file
-export. Pastikan jaringan BEP20, salah wallet dana bisa hilang.</p>
-<button class="save" onclick="saveSettings()">SIMPAN SETTING
-</button>
-<button class="save" id="proxy_test_btn" onclick="tesProxy()"
-style="margin-top:10px">TES PROXY (cek IP keluar)</button></div>
-</div><div class="tabpanel" id="tab-logwd"><div class="settings"><h2>💸 Log Withdraw</h2>
-<div class="wdtot">
-<div><b id="wd_today">$0.00</b><span>TERKIRIM HARI INI</span></div>
-<div><b id="wd_all">$0.00</b><span>TOTAL TERKIRIM</span></div>
-</div>
+
+<div class="alert" id="fb_alert" role="status"><div>
+<h2 id="fb_alert_title"></h2><p id="fb_alert_text"></p></div>
+<button class="btn small" type="button" onclick="gotoTab('feedback')">Tinjau Feedback</button></div>
+<div class="alert suspendalert" id="susp_alert" role="status"><div>
+<h2 id="susp_alert_title"></h2><p id="susp_alert_text"></p></div>
+<button class="btn small" type="button" onclick="gotoTab('suspend')">Tinjau Suspend</button></div>
+
+<div class="stats" aria-label="Statistik akun">
+<button class="stat" type="button" onclick="statFilter('semua')"><span class="k"><span class="dotc" style="background:#34d399"></span>Aktif</span><b><span id="st_aktif">0</span></b><span class="d">Sedang berjalan / antri</span></button>
+<button class="stat" type="button" onclick="statFilter('jeda')"><span class="k"><span class="dotc" style="background:#fbbf24"></span>Jeda</span><b><span id="st_jeda">0</span></b><span class="d">Istirahat antar tugas</span></button>
+<button class="stat" type="button" onclick="statFilter('stop')"><span class="k"><span class="dotc" style="background:#fb7185"></span>STOP</span><b><span id="st_stop">0</span></b><span class="d">Berhenti / sesi mati</span></button>
+<button class="stat" type="button" onclick="statFilter('macet')"><span class="k"><span class="dotc" style="background:#60a5fa"></span>Macet</span><b><span id="st_macet">0</span></b><span class="d">Perlu dijalankan ulang</span></button>
+<button class="stat" type="button" onclick="statFilter('siapwd')"><span class="k"><span class="dotc" style="background:#60a5fa"></span>Siap WD</span><b><span id="st_wd">0</span></b><span class="d">Saldo lewat $0.10</span></button>
+</div></section>
+<div id="msg" role="status"></div>
+
+<nav class="tabs" aria-label="Bagian panel"><div class="tabs-inner" id="tabs" role="tablist">
+<button class="on" type="button" role="tab" aria-selected="true" data-tab="akun" onclick="showTab('akun',this)">Akun</button>
+<button type="button" role="tab" aria-selected="false" data-tab="feedback" onclick="showTab('feedback',this)">Feedback <span class="count" id="fb_count"></span></button>
+<button type="button" role="tab" aria-selected="false" data-tab="suspend" onclick="showTab('suspend',this)">Suspend <span class="count" id="susp_count"></span></button>
+<button type="button" role="tab" aria-selected="false" data-tab="logwd" onclick="showTab('logwd',this)">Log WD</button>
+<button type="button" role="tab" aria-selected="false" data-tab="riwayat" onclick="showTab('riwayat',this)">Riwayat</button>
+<button type="button" role="tab" aria-selected="false" data-tab="setting" onclick="showTab('setting',this)">Setting</button>
+</div></nav>
+
+<section class="tabpanel on" id="tab-akun">
+<div class="panel-head"><div><h2>Akun</h2><p id="accountSummary">Memuat akun…</p></div>
+<button class="btn primary" type="button" onclick="gotoTambah()">+ Tambah akun</button></div>
+<div class="toolbar">
+<div class="searchbar"><input id="akun_search" type="search" placeholder="Cari akun…" autocomplete="off" aria-label="Cari akun" oninput="akunSearch(this.value)"></div>
+<div class="chips" id="akun_chips" aria-label="Filter status akun">
+<button class="on" type="button" onclick="akunFilter('semua',this)">Semua</button>
+<button type="button" onclick="akunFilter('jeda',this)"><span class="dotc" style="background:#fbbf24"></span>Jeda</button>
+<button type="button" onclick="akunFilter('stop',this)"><span class="dotc" style="background:#fb7185"></span>STOP</button>
+<button type="button" onclick="akunFilter('macet',this)"><span class="dotc" style="background:#60a5fa"></span>Macet</button>
+<button type="button" onclick="akunFilter('siapwd',this)"><span class="dotc" style="background:#60a5fa"></span>Siap WD</button>
+<button type="button" onclick="akunFilter('sesimati',this)">Sesi Mati</button></div>
+<select id="akun_sort" aria-label="Urutkan akun" onchange="akunSort(this.value)">
+<option value="status">Urutkan: Status</option><option value="saldo-desc">Saldo tertinggi</option>
+<option value="saldo-asc">Saldo terendah</option><option value="progres">Progres tertinggi</option>
+<option value="nama">Nama A–Z</option></select></div>
+<div id="cards"></div></section>
+
+<section class="tabpanel" id="tab-feedback">
+<div class="panel-head"><div><h2>Feedback</h2>
+<p>Akun kena FeedbackRequired: aksi dibekukan, istirahat sampai cooldown selesai, lalu dicek otomatis 1x. Lepas = balik ke tab Akun dan jalan lagi. Masih kena = istirahat lebih lama.</p></div></div>
+<div class="summary-grid">
+<div class="summary"><div class="k">Akun dibatasi</div><div class="v" id="fb_sum_count">0</div><div class="d">Menunggu cooldown</div></div>
+<div class="summary"><div class="k">Saldo tertahan</div><div class="v" id="fb_sum_balance">$0.00</div><div class="d">Di akun Feedback</div></div>
+<div class="summary"><div class="k">Recheck berikutnya</div><div class="v" id="fb_sum_next" style="font-size:19px;padding-top:5px">-</div><div class="d">Otomatis 1x percobaan</div></div></div>
+<div id="fb_cards"></div>
+<div class="note warn"><span><strong>COBA LAGI SEKARANG</strong> melewati cooldown. Terlalu cepat bisa memperpanjang pembatasan — pilihan aman biarkan recheck otomatis.</span></div>
+</section>
+
+<section class="tabpanel" id="tab-suspend">
+<div class="panel-head"><div><h2>Suspend</h2>
+<p>Akun kena suspend/checkpoint: istirahat total, dicek otomatis 1x tiap 1 jam. Lepas = balik ke tab Akun. Tetap kena = perbaiki manual di Ig Hub.</p></div></div>
+<div class="summary-grid">
+<div class="summary"><div class="k">Akun suspend</div><div class="v" id="susp_sum_count">0</div><div class="d">Checkpoint / suspend</div></div>
+<div class="summary"><div class="k">Saldo tertahan</div><div class="v" id="susp_sum_balance">$0.00</div><div class="d">Di akun Suspend</div></div>
+<div class="summary"><div class="k">Recheck berikutnya</div><div class="v" id="susp_sum_next" style="font-size:19px;padding-top:5px">-</div><div class="d">Otomatis tiap 1 jam</div></div></div>
+<div id="susp_cards"></div></section>
+
+<section class="tabpanel" id="tab-logwd">
+<div class="panel-head"><div><h2>Log Withdraw</h2>
+<p>Auto WD jalan sendiri saat saldo lewat $0.10, tanpa tombol manual. Wallet cuma ujung tersamar.</p></div></div>
+<div class="summary-grid">
+<div class="summary"><div class="k">Siap WD</div><div class="v" id="wd_ready">0 akun</div><div class="d">Saldo lewat $0.10</div></div>
+<div class="summary"><div class="k">Terkirim hari ini</div><div class="v" id="wd_today">$0.00</div><div class="d">Submitted, belum tentu paid</div></div>
+<div class="summary"><div class="k">Total terkirim</div><div class="v" id="wd_all">$0.00</div><div class="d">Semua catatan log</div></div></div>
 <div class="wdfilter" id="wd_filter">
-<button class="on" onclick="wdFilter('semua',this)">Semua</button>
-<button onclick="wdFilter('submitted',this)">Terkirim</button>
-<button onclick="wdFilter('repeated',this)">Sudah diajukan</button>
-<button onclick="wdFilter('error',this)">Error</button>
-<button onclick="wdFilter('skipped',this)">Dilewati</button>
+<button class="on" type="button" onclick="wdFilter('semua',this)">Semua</button>
+<button type="button" onclick="wdFilter('submitted',this)">Terkirim</button>
+<button type="button" onclick="wdFilter('repeated',this)">Sudah diajukan</button>
+<button type="button" onclick="wdFilter('error',this)">Error</button>
+<button type="button" onclick="wdFilter('skipped',this)">Dilewati</button></div>
+<div class="listcard" id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
+<button class="save" type="button" onclick="exportWdLog()">EXPORT LOG WD (download JSON, wallet tersamar)</button>
+</section>
+
+<section class="tabpanel" id="tab-riwayat">
+<div class="panel-head"><div><h2>Riwayat</h2><p>Aktivitas terakhir panel.</p></div></div>
+<div class="listcard" id="events"><div class="ev">Belum ada riwayat.</div></div>
+</section>
+
+<section class="tabpanel" id="tab-setting">
+<div class="panel-head"><div><h2>Setting</h2><p>Tambah akun, backup, batas tugas, proxy, dan Auto WD.</p></div></div>
+<nav class="setting-nav" aria-label="Bagian setting">
+<a href="#tambah-akun">Tambah akun</a><a href="#backup">Backup</a><a href="#tugas-batas">Tugas &amp; batas</a>
+<a href="#proxy">Proxy</a><a href="#auto-wd">Auto WD</a></nav>
+
+<div class="settings" id="tambah-akun"><h2>Tambah akun</h2>
+<p class="desc">Pilih satu metode. Hanya form metode terpilih yang tampil.</p>
+<div class="segmented" role="group" aria-label="Metode tambah akun">
+<button type="button" data-method="password" aria-pressed="true" onclick="setMethod('password')">Password + TOTP</button>
+<button type="button" data-method="sessionid" aria-pressed="false" onclick="setMethod('sessionid')">Sessionid</button>
+<button type="button" data-method="json" aria-pressed="false" onclick="setMethod('json')">Import JSON</button></div>
+
+<div class="method-form active" id="method-password">
+<div class="grid">
+<label>Username IG (tanpa @)<input id="t_user" autocomplete="off"></label>
+<label>Password IG<input id="t_pass" type="password" autocomplete="new-password"></label></div>
+<label style="margin-top:12px">Kunci TOTP 2FA (kode rahasia authenticator, bukan 6 digit; kosongkan kalau tanpa 2FA)
+<input id="t_totp" type="password" autocomplete="off"></label>
+<label style="margin-top:12px">Cookie layanan (JSON cookie-editor, door/token/kd; boleh kosong, pasang belakangan)
+<textarea id="t_cookie"></textarea></label>
+<p class="warn">Password &amp; kunci TOTP hanya dipakai buat login saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit (nunggu kode TOTP segar). Jangan login beruntun cepat.</p>
+<button class="save primary" id="t_btn" type="button" onclick="tambahAkun()">LOGIN + TAMBAH AKUN</button></div>
+
+<div class="method-form" id="sessionid_box">
+<h2 style="font-size:15px">Tambah / Perbaiki Akun via Sessionid</h2>
+<p class="desc" style="margin-bottom:12px">Dari Ig Hub/browser yang sudah login, tanpa password. Buat akun baru dan memperbaiki SESI MATI/checkpoint yang sudah lepas: tempel sessionid baru, cookie pr.social lama tetap dipakai (kolom cookie kosongkan). Sesudah berhasil akun otomatis coba jalan lagi. Jangan jalankan akun sama di HP dan VPS bersamaan.</p>
+<label>Username IG (tanpa @)<input id="sid_user" autocomplete="off"></label>
+<label style="margin-top:12px">Sessionid / cookie string lengkap (kolom tersembunyi)
+<input id="sid_input" type="password" autocomplete="new-password" placeholder="Tempel &lt;&lt;&lt;SESSIONID&gt;&gt;&gt; di sini"></label>
+<label style="margin-top:12px">Cookie layanan OPSIONAL (JSON cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki akun lama, cookie lama tetap dipakai; akun baru tanpa cookie jadi BELUM COOKIE)
+<textarea id="sid_cookie"></textarea></label>
+<p class="warn">Sessionid itu akses login akun. Kolomnya tersembunyi, isinya tidak disimpan mentah dan tidak dicatat. Jangan dikirim ke siapa pun, jangan login beruntun.</p>
+<button class="save primary" id="sid_btn" type="button" onclick="tambahSessionid()">LOGIN SESSIONID</button></div>
+
+<div class="method-form" id="import_sesi_box">
+<h2 style="font-size:15px">Import Sesi (instagrapi JSON)</h2>
+<p class="desc" style="margin-bottom:12px">Buat akun baru dan memperbaiki SESI MATI/IG terblokir: import session IG baru, cookie pr.social lama tetap dipakai (kolom cookie kosongkan). Tanpa login password. Sesudah import akun otomatis coba jalan lagi. Jangan jalankan akun sama di HP dan VPS bersamaan.</p>
+<label>Username IG (tanpa @; kosongkan kalau pilih file, otomatis dari nama file)
+<input id="i_user" autocomplete="off" placeholder="otomatis dari nama file .json"></label>
+<label style="margin-top:12px">Tempel isi file session JSON
+<textarea id="i_json" placeholder="tempel session JSON di sini"></textarea></label>
+<label style="margin-top:12px">Atau pilih file session .json
+<input id="i_file" type="file" accept=".json,application/json" onchange="sesiFileDipilih(this)"></label>
+<label style="margin-top:12px">Cookie layanan (JSON cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki sesi mati, cookie lama tetap dipakai)
+<textarea id="i_cookie"></textarea></label>
+<p class="warn">File session JSON itu akses login akun. Jangan dikirim ke siapa pun, jangan di-screenshot isinya.</p>
+<button class="save primary" id="i_btn" type="button" onclick="importSesi()">IMPORT SESI</button></div>
 </div>
-<div id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
-<button class="save" onclick="exportWdLog()">EXPORT LOG WD
-(download JSON, wallet tersamar)</button></div>
-</div><div class="tabpanel" id="tab-riwayat"><div class="settings"><h2>Riwayat</h2>
-<div id="events"><div class="ev">Belum ada riwayat.</div></div></div></div>
-</div><script>
+
+<div class="settings" id="backup"><h2>Backup Semua Akun</h2>
+<p class="warn">File export isinya akses login SEMUA akun. Jangan dikirim ke siapa pun. Wallet WD tidak ikut export, demi keamanan.</p>
+<button class="save" type="button" onclick="exportAkun()">EXPORT SEMUA AKUN (download file)</button>
+<label style="margin-top:14px">Import file backup (dari aplikasi Panel Tugas / VPS lain)
+<input id="imp_file" type="file" accept=".json,application/json"></label>
+<button class="save" type="button" onclick="importAkun()">IMPORT FILE ITU</button></div>
+
+<div class="settings" id="tugas-batas"><h2>Tugas &amp; batas</h2>
+<p class="desc">Follow + like, batas rolling per akun. Jeda submit tugas minimal 5 detik, target sisa tugas di atas 500.</p>
+<div class="grid" style="margin-top:14px">
+<label>Paralel akun<input id="s_paralel" type="number" min="1" max="50"></label>
+<label>Batas per jam<input id="s_max_jam" type="number" min="1"></label>
+<label>Batas per hari<input id="s_max_hari" type="number" min="1"></label>
+<label>Jeda antar tugas (menit)<input id="s_jeda_menit" type="number" min="1"></label></div></div>
+
+<div class="settings" id="proxy"><h2>Proxy Instagram (residential)</h2>
+<p class="desc">IP VPS sering kena rate-limit Instagram (429). Proxy sticky per akun: tiap akun dapat IP sendiri yang tetap ±60 menit, GANTI IP dan rotasi otomatis saat 429/koneksi gagal. Hanya trafik Instagram lewat proxy, layanan tugas tetap langsung. Berlaku mulai akun dijalankan berikutnya.</p>
+<label class="checkrow"><input id="s_proxy_on" type="checkbox">Proxy NYALA</label>
+<div class="grid" style="margin-top:12px">
+<label>Host proxy<input id="s_proxy_host" placeholder="gw.dataimpulse.com" autocomplete="off"></label>
+<label>Port proxy<input id="s_proxy_port" type="number" min="1" max="65535"></label>
+<label>Username proxy<input id="s_proxy_user" autocomplete="off" placeholder="username__cr.id"></label>
+<label>Password proxy<input id="s_proxy_pass" type="password" autocomplete="new-password" placeholder="isi password proxy"></label></div>
+<p class="warn" id="proxy_pass_note">Password proxy hanya disimpan di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak mau mengganti yang sudah tersimpan.</p>
+<button class="save" id="proxy_test_btn" type="button" onclick="tesProxy()">TES PROXY (cek IP keluar)</button></div>
+
+<div class="settings" id="auto-wd"><h2>Auto WD (USDT BEP20)</h2>
+<p class="desc">Balance akun lewat $0.10, panel langsung otomatis withdraw (dibulatkan ke bawah ke sen), tanpa tombol manual. Wallet tujuan diambil otomatis dari wallet terdaftar di akun pr.social itu sendiri. Dicek tiap balance diperbarui, sesudah tugas, tiap CEK, dan berkala tiap 5 menit.</p>
+<label class="checkrow"><input id="s_wd_auto" type="checkbox">Auto WD NYALA</label>
+<label style="margin-top:12px">Wallet override (OPSIONAL, kosong = pakai wallet pr.social tiap akun; isi HAPUS buat menghapus override)
+<input id="s_wd_wallet" autocomplete="off" placeholder="kosong = wallet pr.social tiap akun"></label>
+<p class="warn" id="wd_wallet_note">Override hanya disimpan di server, yang ditampilkan cuma ujungnya, dan tidak ikut file export. Pastikan jaringan BEP20, salah wallet dana bisa hilang.</p>
+<button class="save primary" type="button" onclick="saveSettings()">SIMPAN SETTING</button></div>
+</section>
+</div>
+
+<div class="controls"><div class="controls-inner">
+<div class="action-state" id="actionState">Memuat status…</div>
+<button class="jalan" type="button" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
+<button class="ulang" type="button" onclick="control('ulang')">↻ JALANKAN ULANG</button>
+<button type="button" onclick="control('cek')">CEK</button>
+<button class="stop" type="button" onclick="control('stop')">■ STOP SEMUA</button>
+</div></div>
+<script>
 const CSRF="__CSRF__";
 const COLORS=["#4f7ddf","#2ea86b","#c94f7c","#7c5cd6","#d98a2b",
 "#2b9fd9","#d94f4f","#5c8a2b"];
@@ -530,14 +483,31 @@ return COLORS[h%COLORS.length]}
 function esc(s){return String(s??"").replace(/[&<>"']/g,
 c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 let settingsLoaded=false;
-let lastData=null,searchQuery="",filterAkun="semua";
+let lastData=null,searchQuery="",filterAkun="semua",sortAkun="status";
 const expandedAkun=new Set();
 function showTab(name,btn){
  document.querySelectorAll(".tabpanel").forEach(el=>
   el.classList.toggle("on",el.id==="tab-"+name));
- document.querySelectorAll("#tabs button").forEach(b=>
-  b.classList.toggle("on",b.dataset.tab===name));
+ document.querySelectorAll("#tabs button").forEach(b=>{
+  const on=b.dataset.tab===name;
+  b.classList.toggle("on",on);b.setAttribute("aria-selected",on);});
 }
+function gotoTab(name){showTab(name);
+ document.querySelector(".tabs").scrollIntoView({behavior:"smooth",block:"start"});}
+function setMethod(m){
+ document.querySelectorAll("[data-method]").forEach(b=>
+  b.setAttribute("aria-pressed",b.dataset.method===m));
+ document.getElementById("method-password").classList.toggle("active",m==="password");
+ document.getElementById("sessionid_box").classList.toggle("active",m==="sessionid");
+ document.getElementById("import_sesi_box").classList.toggle("active",m==="json");}
+function gotoTambah(){showTab("setting");setMethod("password");
+ document.getElementById("tambah-akun").scrollIntoView({behavior:"smooth",block:"start"});}
+function statFilter(f){showTab("akun");
+ const btn=[...document.querySelectorAll("#akun_chips button")]
+  .find(b=>(b.getAttribute("onclick")||"").includes("'"+f+"'"));
+ akunFilter(f,btn||document.querySelector("#akun_chips button"));
+ document.querySelector(".tabs").scrollIntoView({behavior:"smooth",block:"start"});}
+function akunSort(v){sortAkun=v;if(lastData)renderAccounts(lastData);}
 function akunSearch(v){searchQuery=v.trim().toLowerCase();
  if(lastData)renderAccounts(lastData);}
 function akunFilter(f,btn){filterAkun=f;
@@ -568,12 +538,20 @@ function lolosFilter(a){
   default:return true;}}
 function renderAccounts(d){
   const box=document.getElementById("cards");
-  if(!d.accounts.filter(a=>!a.feedback&&!a.suspend).length){box.innerHTML=
-   '<div class="empty">Belum ada akun. Buka tab Setting, isi form Tambah Akun.</div>';
-   return;}
-  const list=d.accounts.filter(lolosFilter)
-   .slice().sort((x,y)=>rankAkun(x)-rankAkun(y)
-    ||x.nama.localeCompare(y.nama));
+  const sehat=d.accounts.filter(a=>!a.feedback&&!a.suspend);
+  if(!sehat.length){box.innerHTML=
+   '<div class="empty">Belum ada akun di tab Akun. Buka tab Setting, isi form Tambah Akun.</div>';
+   document.getElementById("accountSummary").textContent=
+    "0 akun di tab Akun (Feedback/Suspend di tab sendiri).";return;}
+  const list=d.accounts.filter(lolosFilter).slice().sort((x,y)=>{
+   if(sortAkun==="saldo-desc")return (y.balance||0)-(x.balance||0);
+   if(sortAkun==="saldo-asc")return (x.balance||0)-(y.balance||0);
+   if(sortAkun==="progres")return y.tugas-x.tugas;
+   if(sortAkun==="nama")return x.nama.localeCompare(y.nama);
+   return rankAkun(x)-rankAkun(y)||x.nama.localeCompare(y.nama);});
+  document.getElementById("accountSummary").textContent=
+   "Menampilkan "+list.length+" dari "+sehat.length+
+   " akun. Feedback/Suspend di tab sendiri.";
   if(!list.length){box.innerHTML=
    '<div class="empty">Tidak ada akun cocok dengan cari/filter ini.</div>';
    return;}
@@ -586,15 +564,24 @@ function renderAccounts(d){
    const sesiMati=sesiMatiAkun(a);
    const open=expandedAkun.has(a.nama);
    const nm=esc(a.nama);
-   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${["STOP","ERROR"].includes(a.status)?" stopcard":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
-    <div class="row"><div class="avatar"
-     style="background:linear-gradient(135deg,${color(a.nama)},#37C8E6)">${esc(a.nama[0].toUpperCase())}
-     </div><div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
+   const sisa=Math.max(0,(a.max_hari||0)-a.tugas);
+   const note=sesiMati?"Sesi mati — perbaiki sesi":wd?"Siap WD, auto withdraw jalan":
+    a.jeda_sisa>0?"Jeda, lanjut dalam "+a.jeda_sisa+" detik":
+    active?"Mengerjakan tugas":a.status==="nunggu"?"Nunggu tugas/slot kosong":
+    a.status==="penuh"?"Tugas penuh, cari tugas lain":"Status "+a.status;
+   return `<article class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${["STOP","ERROR"].includes(a.status)?" stopcard":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
+    <div class="row"><div class="avatar">${esc(a.nama[0].toUpperCase())}</div>
+     <div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
      <span class="st ${esc(a.status)}">● ${esc(a.status)}</span></div>
-     <div class="rowmeta">A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari}${jeda}</div></div>
-     <span class="rowq">Q${a.q}</span>
-     <span class="rowbal">${bal}</span><span class="chev">›</span></div>
+     <div class="rowmeta">${esc(note)}</div></div>
+     <span class="rowbal">${bal}<small>saldo</small></span><span class="chev">›</span></div>
+    <div class="progress-row"><span>Tugas 24 jam <strong>${a.tugas}/${a.max_hari}</strong></span><span>${Math.round(pct)}%</span></div>
     <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="meta-grid">
+     <div class="meta"><div class="k">Antrean Q</div><div class="v">${a.q} tugas</div></div>
+     <div class="meta"><div class="k">Sisa target</div><div class="v">${sisa} tugas</div></div>
+     <div class="meta"><div class="k">Disetujui / Review</div><div class="v">A${a.a>=0?a.a:"-"} / R${a.r>=0?a.r:"-"}</div></div>
+    </div>
     ${open?`<div class="detail" onclick="event.stopPropagation()">
     ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
     ${wd?'<span class="wdbadge">SIAP WD</span>':""}
@@ -611,7 +598,7 @@ function renderAccounts(d){
      <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
      <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
     </div></div>`:""}
-   </div>`}).join("");
+   </article>`}).join("");
 }
 function fmtWaktu(ts){
  if(!ts)return"-";
@@ -627,8 +614,12 @@ function renderFeedback(d){
  const box=document.getElementById("fb_cards");
  const list=d.accounts.filter(a=>a.feedback)
   .slice().sort((x,y)=>x.feedback_until-y.feedback_until);
- document.getElementById("fb_count").textContent=
-  list.length?"("+list.length+")":"";
+ document.getElementById("fb_count").textContent=list.length||"";
+ document.getElementById("fb_sum_count").textContent=list.length;
+ document.getElementById("fb_sum_balance").textContent="$"+
+  list.reduce((s,a)=>s+(a.balance||0),0).toFixed(2);
+ document.getElementById("fb_sum_next").textContent=
+  list.length?fmtWaktu(list[0].feedback_until):"-";
  if(!list.length){box.innerHTML=
   '<div class="empty">Tidak ada akun kena FeedbackRequired. Semua di tab Akun.</div>';
   return;}
@@ -637,11 +628,11 @@ function renderFeedback(d){
   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
   return `<div class="card stopcard">
    <div class="row"><div class="avatar"
-    style="background:linear-gradient(135deg,${color(a.nama)},#FF7A7A)">${esc(a.nama[0].toUpperCase())}
+    >${esc(a.nama[0].toUpperCase())}
     </div><div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
     <span class="st FEEDBACK">● FEEDBACK</span></div>
     <div class="rowmeta">A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari} • Q${a.q}</div></div>
-    <span class="rowbal">${bal}</span></div>
+    <span class="rowbal">${bal}<small>saldo</small></span></div>
    <div class="detail" style="display:block">
    <div class="target">Kena sejak ${fmtWaktu(a.feedback_since)}${a.feedback_action?" • aksi dibekukan: "+esc(a.feedback_action):""}${a.feedback_count>1?" • ke-"+a.feedback_count:""}</div>
    <div class="target">Selesai / recheck otomatis: <b>${fmtWaktu(a.feedback_until)}</b> (${fmtSisa(a.jeda_sisa)})</div>
@@ -656,8 +647,12 @@ function renderSuspend(d){
  const box=document.getElementById("susp_cards");
  const list=d.accounts.filter(a=>a.suspend)
   .slice().sort((x,y)=>x.suspend_until-y.suspend_until);
- document.getElementById("susp_count").textContent=
-  list.length?"("+list.length+")":"";
+ document.getElementById("susp_count").textContent=list.length||"";
+ document.getElementById("susp_sum_count").textContent=list.length;
+ document.getElementById("susp_sum_balance").textContent="$"+
+  list.reduce((s,a)=>s+(a.balance||0),0).toFixed(2);
+ document.getElementById("susp_sum_next").textContent=
+  list.length?fmtWaktu(list[0].suspend_until):"-";
  if(!list.length){box.innerHTML=
   '<div class="empty">Tidak ada akun suspend/checkpoint. Semua di tab Akun.</div>';
   return;}
@@ -666,11 +661,11 @@ function renderSuspend(d){
   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
   return `<div class="card suspendcard">
    <div class="row"><div class="avatar"
-    style="background:linear-gradient(135deg,${color(a.nama)},#FFB84D)">${esc(a.nama[0].toUpperCase())}
+    >${esc(a.nama[0].toUpperCase())}
     </div><div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
     <span class="st SUSPEND">● SUSPEND</span></div>
     <div class="rowmeta">A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari} • Q${a.q}</div></div>
-    <span class="rowbal">${bal}</span></div>
+    <span class="rowbal">${bal}<small>saldo</small></span></div>
    <div class="detail" style="display:block">
    ${a.suspend_since?`<div class="target">Kena sejak ${fmtWaktu(a.suspend_since)}</div>`:""}
    <div class="target">Recheck otomatis: <b>${fmtWaktu(a.suspend_until)}</b> (${fmtSisa(a.jeda_sisa)})</div>
@@ -688,12 +683,29 @@ async function refresh(){
   const d=await r.json();
   lastData=d;
   const aktif=document.getElementById("aktif");
-  aktif.textContent=d.running?"● AKTIF":"BERHENTI";
+  aktif.textContent=d.running?"● Sistem aktif":"Sistem berhenti";
   aktif.className="pill"+(d.running?"":" off");
   document.getElementById("totalbal").textContent=
    "$"+d.total_balance.toFixed(4);
+  const nFb=d.accounts.filter(a=>a.feedback).length;
+  const nSusp=d.accounts.filter(a=>a.suspend).length;
+  const nWd=d.accounts.filter(a=>a.balance!=null&&a.balance>0.10).length;
   document.getElementById("sub").textContent=
-   d.accounts.length+" akun • follow + like • auto WD > $0.10";
+   d.accounts.length+" akun • follow + like • auto WD > $0.10"+
+   (nFb?" • "+nFb+" Feedback":"")+(nSusp?" • "+nSusp+" Suspend":"");
+  const fa=document.getElementById("fb_alert");
+  fa.classList.toggle("show",nFb>0);
+  if(nFb){document.getElementById("fb_alert_title").textContent=
+    nFb+" akun sedang dibatasi (Feedback)";
+   document.getElementById("fb_alert_text").textContent=
+    "Istirahat sampai cooldown selesai, recheck otomatis 1x. Akun lain tetap jalan.";}
+  const sa=document.getElementById("susp_alert");
+  sa.classList.toggle("show",nSusp>0);
+  if(nSusp){document.getElementById("susp_alert_title").textContent=
+    nSusp+" akun suspend / checkpoint";
+   document.getElementById("susp_alert_text").textContent=
+    "Istirahat total, recheck otomatis tiap 1 jam. Perbaiki manual di Ig Hub kalau tetap kena.";}
+  document.getElementById("wd_ready").textContent=nWd+" akun";
   const cnt=f=>d.accounts.filter(f).length;
   document.getElementById("st_aktif").textContent=
    cnt(a=>a.enabled&&!a.feedback&&!a.suspend&&!["STOP","ERROR","SESI MATI"].includes(a.status));
@@ -720,6 +732,10 @@ async function refresh(){
     document.getElementById("s_wd_wallet").placeholder=
      "override aktif "+d.settings.wd_wallet_masked+
      " tersimpan (kosongkan = tidak diganti)";}
+  document.getElementById("actionState").innerHTML=
+   "<strong>"+document.getElementById("st_aktif").textContent+
+   " akun aktif</strong> • "+nFb+" Feedback • "+nSusp+" Suspend • "+
+   nWd+" siap WD";
   renderAccounts(d);
   renderFeedback(d);
   renderSuspend(d);
@@ -839,7 +855,7 @@ function sesiFileDipilih(inp){
   f.name.replace(/[.]json$/i,"");
 }
 function perbaikiSesi(nama){
- showTab("setting");
+ showTab("setting");setMethod("sessionid");
  document.getElementById("sid_user").value=nama;
  document.getElementById("sid_cookie").value="";
  document.getElementById("i_user").value=nama;
@@ -849,7 +865,7 @@ function perbaikiSesi(nama){
   "cookie kosongkan saja biar cookie pr.social lama tetap dipakai, "+
   "lalu tekan LOGIN SESSIONID. (Atau import file session JSON di "+
   "kotak bawahnya.) Akun otomatis coba lagi.";
- document.getElementById("sessionid_box")
+ document.getElementById("tambah-akun")
   .scrollIntoView({behavior:"smooth",block:"start"});
  setTimeout(()=>document.getElementById("sid_input").focus(),400);
 }
