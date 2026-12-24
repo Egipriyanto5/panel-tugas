@@ -7,7 +7,8 @@ Mirrors the Android app Engine.java:
 - rolling caps (default 10/hour, 240/day), 6-minute delay + jitter
 - macet retry after 60s, STOP exceptions freeze the account + notify
 - 429/connection errors: auto-rotate proxy IP + retry same task
-  (max 3 rotations/task; FeedbackRequired/challenge still STOP)
+  (max 3 rotations/task; FeedbackRequired freezes the account in
+  the separate Feedback tab with cooldown + auto-recheck)
 - balance/A/R refresh hourly, /cek forces it
 - auto-WD pr.social: balance > $0.10 -> withdraw USDT BEP20 to the
   wallet registered on that pr.social account (GET cabinet/wallet;
@@ -169,6 +170,59 @@ _CHECKPOINT = re.compile(
 
 def is_checkpoint(info):
     return bool(_CHECKPOINT.search(str(info or "")))
+
+
+# FeedbackRequired (instagrapi best practices, Egi 24 Des): inspect
+# feedback_message, do NOT repeat the action, freeze the account
+# for a cooldown, disable the offending action type. Accounts move
+# to the separate Feedback tab; after cooldown ONE staggered
+# recheck attempt, still blocked = freeze again (escalating),
+# success = back to Akun automatically.
+FEEDBACK_DEFAULT = 24 * 3600     # no time in message: estimate 24h
+FEEDBACK_MAX = 7 * 86400
+_FEEDBACK = re.compile(r"FeedbackRequired|feedback_required",
+                       re.IGNORECASE)
+_FEEDBACK_WAIT = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*"
+    r"(detik|menit|jam|hari|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|h|d)\b",
+    re.IGNORECASE)
+_FEEDBACK_UNIT = {"detik": 1, "second": 1, "seconds": 1, "sec": 1,
+                  "secs": 1, "menit": 60, "minute": 60,
+                  "minutes": 60, "min": 60, "mins": 60,
+                  "jam": 3600, "hour": 3600, "hours": 3600,
+                  "hr": 3600, "hrs": 3600, "h": 3600,
+                  "hari": 86400, "day": 86400, "days": 86400,
+                  "d": 86400}
+
+
+def is_feedback(info):
+    return bool(_FEEDBACK.search(str(info or "")))
+
+
+def parse_feedback_wait(text):
+    """Cooldown seconds named in feedback_message, or None.
+    Handles ID/EN: '24 jam', '2 hari', '30 menit', '24 hours',
+    'try again in 3 days'. Clamped 1h..7d so a stray number in
+    the message cannot freeze for seconds or forever."""
+    m = _FEEDBACK_WAIT.search(str(text or ""))
+    if not m:
+        return None
+    try:
+        n = float(m.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    detik = n * _FEEDBACK_UNIT[m.group(2).lower()]
+    return int(min(FEEDBACK_MAX, max(3600, detik)))
+
+
+def feedback_cooldown(count, message=""):
+    """Freeze length: parsed message time wins; else escalating
+    estimate 24h -> 48h -> 72h ... cap 7d."""
+    parsed = parse_feedback_wait(message)
+    if parsed:
+        return parsed, True
+    return min(FEEDBACK_MAX,
+               FEEDBACK_DEFAULT * max(1, int(count or 1))), False
 
 
 # ---------- auto-WD (pure helpers, unit-tested) ----------
@@ -586,7 +640,8 @@ def format_status(accounts, settings, running, now=None):
             f"R{a.get('review', -1) if a.get('review', -1) >= 0 else '-'}"
             f"{jeda} {bal_s} -> {rt.get('target', '-')}")
         if rt.get("info") and rt.get("status") in (
-                "macet", "STOP", "SESI MATI", "ERROR", "dimatikan"):
+                "macet", "STOP", "SESI MATI", "ERROR", "dimatikan",
+                "FEEDBACK"):
             lines.append(f"  ! {rt['info'][:160]}")
     if not accounts:
         lines.append("(belum ada akun, /tambah buat mulai)")
@@ -805,6 +860,14 @@ def normalize_account(row):
         "checkpoint_info": row.get("checkpoint_info") or "",
         "checkpoint_recheck_at":
             row.get("checkpoint_recheck_at") or 0,
+        # FeedbackRequired freeze (separate Feedback tab):
+        # since/until epoch, offending action, repeat count.
+        "feedback_info": row.get("feedback_info") or "",
+        "feedback_message": row.get("feedback_message") or "",
+        "feedback_action": row.get("feedback_action") or "",
+        "feedback_since": row.get("feedback_since") or 0,
+        "feedback_until": row.get("feedback_until") or 0,
+        "feedback_count": int(row.get("feedback_count") or 0),
     }
     if not a["settings"] and row.get("pySettings"):
         try:
@@ -864,6 +927,74 @@ class Engine:
             f"recheck otomatis sesudahnya: "
             f"{str(info or '')[:160]}")
 
+    def _tandai_feedback(self, a, info, action="", message="",
+                         now=None):
+        """Freeze a FeedbackRequired account (best practices:
+        stop repeating the action, cooldown, offending action
+        disabled). Moves to Feedback tab until recheck succeeds."""
+        now = time.time() if now is None else now
+        a["feedback_count"] = int(a.get("feedback_count") or 0) + 1
+        pesan = str(message or info or "")[:500]
+        tunggu, pasti = feedback_cooldown(a["feedback_count"], pesan)
+        a["feedback_info"] = str(info or "")[:300]
+        a["feedback_message"] = pesan
+        a["feedback_action"] = action or a.get("feedback_action") or ""
+        a["feedback_since"] = now
+        a["feedback_until"] = now + tunggu
+        jam = tunggu / 3600
+        label = (f"{jam:g} jam" if pasti
+                 else f"perkiraan {jam:g} jam")
+        a["_rt"].update(
+            status="FEEDBACK", target="-",
+            info=(pesan[:200]
+                  + f" | feedback: istirahat {label}, "
+                    "recheck otomatis sesudahnya"),
+            jeda_sampai=a["feedback_until"])
+        self.store.save()
+        self.notify(
+            f"[{a['nama']}] FeedbackRequired"
+            f"{' (' + a['feedback_action'] + ')' if a['feedback_action'] else ''}"
+            f", pindah tab Feedback, istirahat {label}, "
+            f"recheck otomatis sesudahnya: {pesan[:160]}")
+
+    def _bersihkan_feedback(self, a):
+        a["feedback_info"] = ""
+        a["feedback_message"] = ""
+        a["feedback_action"] = ""
+        a["feedback_since"] = 0
+        a["feedback_until"] = 0
+        a["feedback_count"] = 0
+
+    def _recheck_feedback_once(self, now=None):
+        """Start at most one due feedback account (stagger).
+        The worker's first task is the recheck attempt: success
+        clears feedback (back to Akun), FeedbackRequired again
+        freezes escalating. feedback_until is kept (in the past)
+        until success/freeze so the account stays in Feedback
+        tab while the attempt runs."""
+        now = time.time() if now is None else now
+        if not self.running:
+            return []
+        for a in list(self.store.accounts):
+            if not a.get("enabled", True):
+                continue
+            if a["nama"] in self.aktif:
+                continue
+            if account_state(a) != "LENGKAP":
+                continue
+            due = a.get("feedback_until") or 0
+            if not due or due > now:
+                continue
+            if a["_rt"].get("status") not in ("FEEDBACK", "STOP"):
+                continue
+            self.notify(
+                f"[{a['nama']}] recheck feedback otomatis "
+                f"(1x percobaan, aksi {a.get('feedback_action') or '-'} "
+                f"tetap dimatikan dulu)")
+            self.start_account(a["nama"], _recheck=True)
+            return [a["nama"]]
+        return []
+
     def _recheck_checkpoint_once(self, now=None):
         """Start at most one due checkpoint account (stagger, no
         burst). Returns list of names started."""
@@ -895,7 +1026,10 @@ class Engine:
         while True:
             time.sleep(30)
             try:
-                self._recheck_checkpoint_once()
+                # One staggered recheck per scan across both
+                # checkpoint and feedback rests: no burst.
+                if not self._recheck_checkpoint_once():
+                    self._recheck_feedback_once()
             except Exception:
                 pass
 
@@ -1357,9 +1491,16 @@ class Engine:
         clean tasks found; [] when nothing qualifies anywhere --
         caller rests (nunggu) instead of claiming penuh tasks."""
         follow, like, gagal = [], [], None
+        # Feedback recheck: offending action stays disabled for
+        # the first attempt (best practices); only if no other
+        # action task exists does the caller fall back below.
+        terlarang_aksi = (a.get("feedback_action")
+                          if a.get("feedback_until") else "")
         for page in range(1, MAX_TASK_PAGE + 1):
             baru = 0
             for action, acc in (("follow", follow), ("like", like)):
+                if action == terlarang_aksi:
+                    continue
                 try:
                     rows = self._ambil_rows(a, action, page)
                     baru += len(rows)
@@ -1373,10 +1514,27 @@ class Engine:
                       and left_ok(t["row"])]
             if len(bersih) >= 5 or page == MAX_TASK_PAGE \
                     or baru == 0:
+                if not bersih and terlarang_aksi:
+                    # No non-offending task anywhere and cooldown
+                    # already passed: one careful retry of the
+                    # offending action is the recheck itself.
+                    a["_feedback_fallback"] = True
+                    try:
+                        return self._ambil_tugas_fallback(a)
+                    finally:
+                        a.pop("_feedback_fallback", None)
                 if not bersih and gagal and not merged:
                     raise gagal
                 return bersih
         return []
+
+    def _ambil_tugas_fallback(self, a):
+        aksi = a.get("feedback_action")
+        a["feedback_action"] = ""
+        try:
+            return self._ambil_tugas(a)
+        finally:
+            a["feedback_action"] = aksi
 
     def _exec_lock(self, nama):
         with self.lock:
@@ -1465,6 +1623,8 @@ class Engine:
                 self.store.save()
             if fr.get("status") != "ok":
                 a["_rt"]["info"] = fr.get("info", "")
+                a["_rt"]["feedback_message"] = \
+                    fr.get("feedback_message", "")
                 # 429 / dead proxy connection: IP problem, not
                 # account. Caller rotates IP + retries same task.
                 # FeedbackRequired/challenge stay STOP/rest.
@@ -1552,6 +1712,18 @@ class Engine:
 
     def _jalan_isi(self, a, gen):
         rt = a["_rt"]
+        fb_due = a.get("feedback_until") or 0
+        if fb_due > time.time():
+            # Feedback freeze (e.g. after update): stay in the
+            # Feedback tab, do not repeat the blocked action
+            # until the auto-recheck fires.
+            rt.update(status="FEEDBACK", target="-",
+                      info=((a.get("feedback_message")
+                             or a.get("feedback_info", ""))
+                            + " | feedback: istirahat, "
+                              "recheck otomatis sesudahnya"),
+                      jeda_sampai=fb_due)
+            return
         due = a.get("checkpoint_recheck_at") or 0
         if due > time.time():
             # Still resting from checkpoint (e.g. after update):
@@ -1586,6 +1758,11 @@ class Engine:
                     return
                 rt.update(status="login", jeda_sampai=0)
             if sesi.get("status") == "macet":
+                if is_feedback(sesi.get("info")):
+                    self._tandai_feedback(
+                        a, sesi.get("info", ""),
+                        message=sesi.get("feedback_message", ""))
+                    return
                 if is_checkpoint(sesi.get("info")):
                     self._tandai_checkpoint(a, sesi.get("info", ""))
                     return
@@ -1723,6 +1900,12 @@ class Engine:
                         break
                     if hasil == "ganti_ip":
                         hasil = "macet"   # rotasi habis: macet biasa
+                    if hasil in ("stop", "macet") and not executed \
+                            and is_feedback(rt["info"]):
+                        self._tandai_feedback(
+                            a, rt["info"], action=tugas["action"],
+                            message=rt.get("feedback_message", ""))
+                        return
                     if hasil == "stop" and is_checkpoint(rt["info"]):
                         self._tandai_checkpoint(a, rt["info"])
                         return
@@ -1757,6 +1940,11 @@ class Engine:
                     rt["macet_count"] = 0
                     a["checkpoint_info"] = ""
                     a["checkpoint_recheck_at"] = 0
+                    if a.get("feedback_until"):
+                        self._bersihkan_feedback(a)
+                        self.notify(
+                            f"[{a['nama']}] feedback selesai, "
+                            "balik ke tab Akun dan jalan lagi")
                     pending = None
                     rotasi = 0
                     if row.get("id") in a.get("claimed", []):
@@ -1822,7 +2010,13 @@ class Engine:
             siap = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
                     and a.get("enabled", True)
+                    and not (a.get("feedback_until") or 0)
+                    > time.time()
                     and self.aktif.get(a["nama"]) != self.generation]
+            fb_rest = [a for a in self.store.accounts
+                       if a.get("enabled", True)
+                       and (a.get("feedback_until") or 0)
+                       > time.time()]
             mati = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
                     and not a.get("enabled", True)]
@@ -1843,9 +2037,13 @@ class Engine:
             if mati:
                 msg += (f". {len(mati)} akun dimatikan manual tetap "
                         "berhenti.")
+            if fb_rest:
+                msg += (f". {len(fb_rest)} akun di tab Feedback "
+                        "istirahat, recheck otomatis sesudah "
+                        "cooldown.")
             return msg
 
-    def start_account(self, nama):
+    def start_account(self, nama, _recheck=False):
         """Per-account JALANKAN AKUN: switch on + run just this one.
         Also the retry path for STOP/action-block accounts: clears
         the STOP state so it tries again. Other accounts untouched;
@@ -1860,9 +2058,16 @@ class Engine:
                         "Login/import sesi + pasang cookie dulu.")
             a["enabled"] = True
             a["checkpoint_recheck_at"] = 0
+            if not _recheck and a.get("feedback_until"):
+                # Manual COBA LAGI overrides the freeze (Egi's
+                # call); auto-recheck keeps the record so the
+                # account stays in Feedback tab during attempt
+                # and success/failure decides where it lands.
+                self._bersihkan_feedback(a)
             rt = a["_rt"]
             if rt.get("status") in ("STOP", "ERROR", "macet",
-                                    "dimatikan", "SESI MATI"):
+                                    "dimatikan", "SESI MATI",
+                                    "FEEDBACK"):
                 rt.update(status="antri", info="", macet_count=0,
                           jeda_sampai=0)
             self.store.save()
@@ -1983,11 +2188,14 @@ class Engine:
                     self._submit(a)
                 if not self.aktif and not any(
                         x.get("enabled", True)
-                        and (x.get("checkpoint_recheck_at") or 0)
-                        > time.time()
+                        and ((x.get("checkpoint_recheck_at") or 0)
+                             > time.time()
+                             or (x.get("feedback_until") or 0)
+                             > time.time())
                         for x in self.store.accounts):
-                    # Keep engine "running" while checkpoint
-                    # accounts rest, so hourly recheck can fire.
+                    # Keep engine "running" while checkpoint /
+                    # feedback accounts rest, so auto-recheck
+                    # can fire.
                     self.running = False
 
     def stop(self):

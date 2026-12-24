@@ -151,7 +151,22 @@ def _client_from(settings_json, device_json, session_json,
     return cl
 
 
-def _extract(cl, status, info=""):
+def _feedback_message(cl, exc=None):
+    """instagrapi best practices: inspect
+    client.last_json.get("feedback_message") on FeedbackRequired
+    so the freeze/cooldown can use Instagram's own wording/time."""
+    for src in (getattr(cl, "last_json", None),
+                getattr(exc, "response", None)):
+        if isinstance(src, dict):
+            for k in ("feedback_message", "feedback_title",
+                      "message"):
+                v = src.get(k)
+                if v:
+                    return str(v)[:500]
+    return ""
+
+
+def _extract(cl, status, info="", feedback_message=""):
     settings = cl.get_settings()
     settings.pop("proxy", None)
     auth = settings.get("authorization_data") or {}
@@ -167,6 +182,7 @@ def _extract(cl, status, info=""):
         "ok": True,
         "status": status,
         "info": info,
+        "feedback_message": feedback_message,
         "sessionid": sessionid,
         "ds_user_id": str(ds),
         "csrftoken": cookies.get("csrftoken", ""),
@@ -564,9 +580,12 @@ def check_session(settings_json, device_json, session_json,
         if name in ("LoginRequired", "ChallengeRequired"):
             return json.dumps({"ok": True, "status": "mati",
                                "info": name})
-        return json.dumps({"ok": False, "status": "macet",
-                           "info": _scrub(f"{name}: {e}",
-                                          _proxy_secrets(proxy))})
+        return json.dumps({
+            "ok": False, "status": "macet",
+            "info": _scrub(f"{name}: {e}", _proxy_secrets(proxy)),
+            "feedback_message": _scrub(
+                _feedback_message(locals().get("cl"), e),
+                _proxy_secrets(proxy), 500)})
 
 
 def _media_pk(cl, target):
@@ -601,15 +620,19 @@ def action(act, target, settings_json, device_json, session_json,
         name = type(e).__name__
         kind = "stop" if name in STOP_EXCEPTIONS else "macet"
         info = _scrub(f"{name}: {e}", _proxy_secrets(proxy))
+        fb_msg = _scrub(_feedback_message(cl, e),
+                        _proxy_secrets(proxy), 500)
         # Persist any refreshed session even on failure when possible.
         if cl is not None:
             try:
-                out = json.loads(_extract(cl, kind, info))
+                out = json.loads(_extract(cl, kind, info, fb_msg))
                 out["ok"] = kind == "ok"
                 return json.dumps(out)
             except Exception:
                 pass
-        return json.dumps({"ok": False, "status": kind, "info": info})
+        return json.dumps({"ok": False, "status": kind,
+                           "info": info,
+                           "feedback_message": fb_msg})
 
 
 def ping():

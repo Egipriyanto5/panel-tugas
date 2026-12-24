@@ -48,6 +48,10 @@ def status_dict(engine):
         enabled = a.get("enabled", True) is not False
         if not enabled:
             status = "dimatikan"
+        elif a.get("feedback_until"):
+            # Feedback freeze/recheck attempt: lives in the
+            # Feedback tab, not the Akun list.
+            status = "FEEDBACK"
         elif state != "LENGKAP" and status == "antri":
             status = state
         accounts.append({
@@ -61,12 +65,21 @@ def status_dict(engine):
             "q": len(a.get("queue", [])),
             "a": a.get("approved", -1),
             "r": a.get("review", -1),
-            "jeda_sisa": max(0, int(rt.get("jeda_sampai", 0) - now)),
+            "jeda_sisa": max(0, int(
+                (a.get("feedback_until") or rt.get("jeda_sampai", 0))
+                - now)),
             "balance": bal if (bal is not None and bal >= 0) else None,
             "target": rt.get("target", "-"),
             "info": rt.get("info", "") if status in (
                 "macet", "STOP", "SESI MATI", "ERROR",
-                "dimatikan") else "",
+                "dimatikan", "FEEDBACK") else "",
+            "feedback": bool(a.get("feedback_until")),
+            "feedback_since": int(a.get("feedback_since") or 0),
+            "feedback_until": int(a.get("feedback_until") or 0),
+            "feedback_action": a.get("feedback_action") or "",
+            "feedback_count": int(a.get("feedback_count") or 0),
+            "feedback_message": (a.get("feedback_message")
+                                 or a.get("feedback_info") or ""),
         })
     return {
         "running": bool(engine.running),
@@ -189,7 +202,7 @@ border:1px solid rgba(255,255,255,.09)}
 .st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B;background:rgba(255,194,75,.12);border-color:rgba(255,194,75,.35)}
 .st.follow,.st.like,.st.kerja,.st.login{color:#2EE6A8;background:rgba(46,230,168,.12);border-color:rgba(46,230,168,.4)}
 .st.antri{color:#5EB1F2;background:rgba(94,177,242,.12);border-color:rgba(94,177,242,.35)}
-.st.macet,.st.STOP,.st.ERROR,.st.SESI{color:#FF7A7A;background:rgba(255,90,90,.13);border-color:rgba(255,90,90,.38)}
+.st.macet,.st.STOP,.st.ERROR,.st.SESI,.st.FEEDBACK{color:#FF7A7A;background:rgba(255,90,90,.13);border-color:rgba(255,90,90,.38)}
 .st.dimatikan{color:#93A4B8}
 .sesibadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:.5px;color:#fff;background:linear-gradient(135deg,#E5484D,#B4232A);box-shadow:0 6px 16px rgba(229,72,77,.35)}
 .card.sesimati{border-color:rgba(229,72,77,.55)}
@@ -335,8 +348,9 @@ body{padding-bottom:110px}
 <button class="stop" onclick="control('stop')">■ STOP SEMUA</button>
 </div>
 <div id="msg"></div></div>
-<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">👤 Akun</button><button data-tab="logwd" onclick="showTab('logwd',this)">💸 Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">🔔 Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">⚙️ Setting</button></div>
+<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">👤 Akun</button><button data-tab="feedback" onclick="showTab('feedback',this)">🚫 Feedback <span id="fb_count"></span></button><button data-tab="logwd" onclick="showTab('logwd',this)">💸 Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">🔔 Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">⚙️ Setting</button></div>
 <div class="tabpanel on" id="tab-akun"><div class="searchbar"><input id="akun_search" placeholder="Cari akun..." autocomplete="off" oninput="akunSearch(this.value)"></div><div class="chips" id="akun_chips"><button class="on" onclick="akunFilter('semua',this)">Semua</button><button onclick="akunFilter('jeda',this)"><i class="dotc" style="background:#FFC24B"></i>Jeda</button><button onclick="akunFilter('stop',this)"><i class="dotc" style="background:#FF7A7A"></i>STOP</button><button onclick="akunFilter('macet',this)"><i class="dotc" style="background:#B18CFF"></i>Macet</button><button onclick="akunFilter('siapwd',this)"><i class="dotc" style="background:#37C8E6"></i>Siap WD</button><button onclick="akunFilter('sesimati',this)">Sesi Mati</button></div><div id="cards"></div></div>
+<div class="tabpanel" id="tab-feedback"><p class="sub">Akun kena FeedbackRequired Instagram: aksi dibekukan, istirahat sampai cooldown selesai, lalu dicek otomatis 1x. Kalau sudah lepas, akun balik sendiri ke tab Akun dan jalan lagi. Kalau masih kena, istirahat lagi lebih lama.</p><div id="fb_cards"></div></div>
 <div class="tabpanel" id="tab-setting">
 <div class="settings"><h2>Tambah Akun</h2>
 <div class="grid">
@@ -525,6 +539,7 @@ function rankAkun(a){
  if(!a.enabled)return 3;
  return 4;}
 function lolosFilter(a){
+ if(a.feedback)return false;
  if(searchQuery&&!a.nama.toLowerCase().includes(searchQuery))
   return false;
  switch(filterAkun){
@@ -536,7 +551,7 @@ function lolosFilter(a){
   default:return true;}}
 function renderAccounts(d){
   const box=document.getElementById("cards");
-  if(!d.accounts.length){box.innerHTML=
+  if(!d.accounts.filter(a=>!a.feedback).length){box.innerHTML=
    '<div class="empty">Belum ada akun. Buka tab Setting, isi form Tambah Akun.</div>';
    return;}
   const list=d.accounts.filter(lolosFilter)
@@ -581,6 +596,45 @@ function renderAccounts(d){
     </div></div>`:""}
    </div>`}).join("");
 }
+function fmtWaktu(ts){
+ if(!ts)return"-";
+ return new Date(ts*1000).toLocaleString("id-ID",
+  {weekday:"short",day:"numeric",month:"short",
+   hour:"2-digit",minute:"2-digit"});}
+function fmtSisa(sec){
+ if(sec<=0)return"waktunya recheck otomatis";
+ const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60);
+ return h>=24?Math.floor(h/24)+" hari "+(h%24)+" jam lagi"
+  :h>0?h+" jam "+m+" menit lagi":m+" menit lagi";}
+function renderFeedback(d){
+ const box=document.getElementById("fb_cards");
+ const list=d.accounts.filter(a=>a.feedback)
+  .slice().sort((x,y)=>x.feedback_until-y.feedback_until);
+ document.getElementById("fb_count").textContent=
+  list.length?"("+list.length+")":"";
+ if(!list.length){box.innerHTML=
+  '<div class="empty">Tidak ada akun kena FeedbackRequired. Semua di tab Akun.</div>';
+  return;}
+ box.innerHTML=list.map(a=>{
+  const nm=esc(a.nama);
+  const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
+  return `<div class="card stopcard">
+   <div class="row"><div class="avatar"
+    style="background:linear-gradient(135deg,${color(a.nama)},#FF7A7A)">${esc(a.nama[0].toUpperCase())}
+    </div><div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
+    <span class="st FEEDBACK">● FEEDBACK</span></div>
+    <div class="rowmeta">A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari} • Q${a.q}</div></div>
+    <span class="rowbal">${bal}</span></div>
+   <div class="detail" style="display:block">
+   <div class="target">Kena sejak ${fmtWaktu(a.feedback_since)}${a.feedback_action?" • aksi dibekukan: "+esc(a.feedback_action):""}${a.feedback_count>1?" • ke-"+a.feedback_count:""}</div>
+   <div class="target">Selesai / recheck otomatis: <b>${fmtWaktu(a.feedback_until)}</b> (${fmtSisa(a.jeda_sisa)})</div>
+   ${a.feedback_message?`<div class="info" title="${esc(a.feedback_message)}">${esc(a.feedback_message)}</div>`:""}
+   <div class="cardbtns">
+    <button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI SEKARANG</button>
+    <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
+    <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
+   </div></div></div>`}).join("");
+}
 async function refresh(){
  try{
   const r=await fetch("/api/status");
@@ -596,7 +650,7 @@ async function refresh(){
    d.accounts.length+" akun • follow + like • auto WD > $0.10";
   const cnt=f=>d.accounts.filter(f).length;
   document.getElementById("st_aktif").textContent=
-   cnt(a=>a.enabled&&!["STOP","ERROR","SESI MATI"].includes(a.status));
+   cnt(a=>a.enabled&&!a.feedback&&!["STOP","ERROR","SESI MATI"].includes(a.status));
   document.getElementById("st_jeda").textContent=
    cnt(a=>["jeda","cooldown","nunggu","penuh"].includes(a.status));
   document.getElementById("st_stop").textContent=
@@ -621,6 +675,7 @@ async function refresh(){
      "override aktif "+d.settings.wd_wallet_masked+
      " tersimpan (kosongkan = tidak diganti)";}
   renderAccounts(d);
+  renderFeedback(d);
   renderWdLog(d.wd_log);
   const ev=document.getElementById("events");
   ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{

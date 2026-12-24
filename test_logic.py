@@ -640,12 +640,16 @@ with tempfile.TemporaryDirectory() as td:
         "status": "stop",
         "info": "FeedbackRequired: feedback_required dibatasi"}
     e._jalan_isi(acc, e.generation)
-    cek("FeedbackRequired: STOP tanpa rotasi IP",
-        acc["proxy_salt"] == 0 and acc["_rt"]["status"] == "STOP")
+    cek("FeedbackRequired: FEEDBACK tanpa rotasi IP",
+        acc["proxy_salt"] == 0
+        and acc["_rt"]["status"] == "FEEDBACK"
+        and acc["feedback_until"] > time.time() + 80000
+        and acc["feedback_action"] == "follow")
     # proxy mati: retry tanpa salt
     st.settings["proxy_on"] = False
     acc.update(enabled=True, history=[], queue=[], claimed=[],
-               proxy_salt=0)
+               proxy_salt=0, feedback_until=0, feedback_action="",
+               feedback_count=0)
     kejadian.clear()
     coba[0] = 0
     eng.ig.do_action = action_429
@@ -1122,6 +1126,133 @@ with tempfile.TemporaryDirectory() as td:
     a2["enabled"] = True
     cek("recheck engine berhenti: tidak jalan",
         e._recheck_checkpoint_once() == [])
+
+
+# FeedbackRequired terpisah (Egi 24 Des): tab Feedback, freeze,
+# cooldown parse/escalating, recheck stagger, sukses balik Akun
+cek("is_feedback + parse wait ID/EN",
+    eng.is_feedback("FeedbackRequired: feedback_required")
+    and not eng.is_feedback("AccountSuspended")
+    and eng.parse_feedback_wait("coba lagi dalam 24 jam") == 86400
+    and eng.parse_feedback_wait("try again in 2 days") == 172800
+    and eng.parse_feedback_wait("tunggu 30 menit") == 3600
+    and eng.parse_feedback_wait("kami membatasi aktivitas") is None)
+cek("feedback cooldown escalating 24/48/72 cap 7 hari",
+    eng.feedback_cooldown(1) == (86400, False)
+    and eng.feedback_cooldown(2) == (172800, False)
+    and eng.feedback_cooldown(3) == (259200, False)
+    and eng.feedback_cooldown(99) == (604800, False)
+    and eng.feedback_cooldown(2, "dalam 6 jam") == (21600, True))
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    f1 = eng.normalize_account(
+        {"nama": "fb1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 1})
+    f2 = eng.normalize_account(
+        {"nama": "fb2", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 2})
+    for a in (f1, f2):
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+        st.accounts.append(a)
+    log = []
+    e = eng.Engine(st, log.append)
+    e.show_profile = lambda a, force=False: None
+    e._sleep = lambda sec, a=None, gen=None: True
+    now = time.time()
+    e._tandai_feedback(f1, "FeedbackRequired: feedback_required",
+                       action="follow",
+                       message="Kami membatasi aktivitas, "
+                               "coba lagi dalam 24 jam",
+                       now=now)
+    cek("tandai feedback: since/until/action/count + status",
+        f1["_rt"]["status"] == "FEEDBACK"
+        and f1["feedback_since"] == now
+        and f1["feedback_until"] == now + 86400
+        and f1["feedback_action"] == "follow"
+        and f1["feedback_count"] == 1
+        and any("tab Feedback" in t for t in log))
+    # persist/export/import fields survive
+    st.save()
+    st2 = eng.Store(os.path.join(td, "accounts.json"))
+    cek("feedback persist sesudah restart",
+        st2.find("fb1")["feedback_until"] == now + 86400)
+    cek("feedback ikut export/import",
+        eng.normalize_account(
+            json.loads(st.export_json())["accounts"][0]
+        )["feedback_action"] == "follow")
+    # recheck: belum waktunya / stagger 1 / dimatikan / engine off
+    e.running = True
+    mulai = []
+    e.start_account = lambda nama, _recheck=False: \
+        mulai.append((nama, _recheck))
+    cek("recheck feedback belum waktunya: tidak jalan",
+        e._recheck_feedback_once(now=now + 100) == [])
+    e._tandai_feedback(f2, "FeedbackRequired", action="like",
+                       message="", now=now - 90000)
+    f1["feedback_until"] = now - 1
+    f2["feedback_until"] = now - 1
+    f2["_rt"]["status"] = "FEEDBACK"
+    cek("recheck feedback jatuh tempo: 1 saja stagger",
+        e._recheck_feedback_once(now=now) == ["fb1"]
+        and mulai == [("fb1", True)])
+    f2["enabled"] = False
+    f1["_rt"]["status"] = "antri"   # fb1 sudah mulai recheck
+    cek("recheck feedback dimatikan: dilewati",
+        e._recheck_feedback_once(now=now) == [])
+    f2["enabled"] = True
+    e.running = False
+    cek("recheck feedback engine berhenti: tidak jalan",
+        e._recheck_feedback_once(now=now) == [])
+    # masih kena saat recheck: freeze lagi escalating (count naik)
+    e._tandai_feedback(f1, "FeedbackRequired", action="follow",
+                       message="", now=now)
+    cek("feedback lagi: count 2, cooldown 48 jam perkiraan",
+        f1["feedback_count"] == 2
+        and f1["feedback_until"] == now + 172800)
+    # sukses tugas sesudah recheck: feedback bersih, balik Akun
+    f1.update(enabled=True, history=[], queue=[], claimed=[],
+              feedback_until=now - 1)
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
+    e._post = lambda a, path, body=None: (
+        {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"code": "queued"})
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 88, "target": "@bebas", "reward": 1},
+         "action": "follow"}]
+    eng.ig.do_action = lambda act, target, a, proxy=None: (
+        a.update(enabled=False) or {"status": "ok", "info": "follow OK"})
+    e._jalan_isi(f1, e.generation)
+    cek("recheck sukses: feedback bersih, Q tercatat",
+        f1["feedback_until"] == 0 and f1["feedback_count"] == 0
+        and f1["queue"] == [88]
+        and any("feedback selesai" in t for t in log))
+    # dashboard: status FEEDBACK + fields, tab terpisah, Akun exclude
+    f2["feedback_until"] = now + 3600
+    f2["feedback_since"] = now
+    f2["feedback_message"] = "dibatasi"
+    class FakeE:
+        store = st
+        running = True
+    d = dash.status_dict(FakeE())
+    fb = [a for a in d["accounts"] if a["nama"] == "fb2"][0]
+    cek("status_dict feedback fields + countdown",
+        fb["status"] == "FEEDBACK" and fb["feedback"] is True
+        and fb["feedback_until"] == int(now + 3600)
+        and 3500 < fb["jeda_sisa"] <= 3600
+        and fb["feedback_message"] == "dibatasi")
+cek("UI tab Feedback terpisah, Akun exclude feedback",
+    'data-tab="feedback"' in dash.DASH_HTML
+    and 'id="tab-feedback"' in dash.DASH_HTML
+    and 'id="fb_cards"' in dash.DASH_HTML
+    and "renderFeedback" in dash.DASH_HTML
+    and "if(a.feedback)return false" in dash.DASH_HTML
+    and "Selesai / recheck otomatis" in dash.DASH_HTML)
+cek("ig feedback_message dari last_json",
+    igmod._feedback_message(
+        type("C", (), {"last_json": {
+            "feedback_message": "coba lagi dalam 24 jam"}})())
+    == "coba lagi dalam 24 jam")
 
 
 print()
