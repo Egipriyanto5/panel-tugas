@@ -1103,8 +1103,8 @@ with tempfile.TemporaryDirectory() as td:
     log = []
     e.notify = log.append
     e._tandai_checkpoint(a1, "AccountSuspended: challenge_required")
-    cek("checkpoint parkir 1 jam status STOP",
-        a1["_rt"]["status"] == "STOP"
+    cek("checkpoint parkir 1 jam status SUSPEND tab Suspend",
+        a1["_rt"]["status"] == "SUSPEND"
         and 3500 < a1["checkpoint_recheck_at"] - time.time() <= 3600
         and any("istirahat 1 jam" in t for t in log))
     e.running = True
@@ -1118,7 +1118,7 @@ with tempfile.TemporaryDirectory() as td:
     cek("recheck jatuh tempo: 1 akun saja (stagger)",
         mulai == ["q1"] and "submit:q1" in log
         and "submit:q2" not in log
-        and any("recheck checkpoint otomatis" in t for t in log))
+        and any("recheck suspend otomatis" in t for t in log))
     a2["enabled"] = False
     cek("recheck akun dimatikan: dilewati",
         e._recheck_checkpoint_once() == [])
@@ -1246,13 +1246,66 @@ cek("UI tab Feedback terpisah, Akun exclude feedback",
     and 'id="tab-feedback"' in dash.DASH_HTML
     and 'id="fb_cards"' in dash.DASH_HTML
     and "renderFeedback" in dash.DASH_HTML
-    and "if(a.feedback)return false" in dash.DASH_HTML
+    and "if(a.feedback||a.suspend)return false" in dash.DASH_HTML
     and "Selesai / recheck otomatis" in dash.DASH_HTML)
 cek("ig feedback_message dari last_json",
     igmod._feedback_message(
         type("C", (), {"last_json": {
             "feedback_message": "coba lagi dalam 24 jam"}})())
     == "coba lagi dalam 24 jam")
+
+# Suspend terpisah + Jalankan Ulang (Egi 25 Des)
+cek("UI tab Suspend terpisah + tombol Jalankan Ulang",
+    'data-tab="suspend"' in dash.DASH_HTML
+    and 'id="tab-suspend"' in dash.DASH_HTML
+    and 'id="susp_cards"' in dash.DASH_HTML
+    and "renderSuspend" in dash.DASH_HTML
+    and "JALANKAN ULANG" in dash.DASH_HTML
+    and "control('ulang')" in dash.DASH_HTML)
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    def mk(nama, status, **kw):
+        a = eng.normalize_account({"nama": nama, "sessionid": "x",
+            "cookie_kd": "k", "cookie_token": "t", **kw})
+        a["_rt"] = {"status": status, "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+        st.accounts.append(a); return a
+    susp = mk("susp1", "STOP",
+              checkpoint_info="AccountSuspended",
+              checkpoint_recheck_at=time.time() + 1800)
+    fb = mk("fb1", "FEEDBACK", feedback_until=time.time() + 86400)
+    mac = mk("mac1", "macet"); nung = mk("nung1", "nunggu")
+    jed = mk("jed1", "jeda"); run = mk("run1", "follow")
+    ant = mk("ant1", "antri"); stp = mk("stp1", "STOP")
+    e = eng.Engine.__new__(eng.Engine)
+    e.store = st; e.running = True; e.generation = 1
+    e.aktif = {}; e.threads = {}; e.restart_akun = set()
+    e.stop_akun = {}; e.lock = threading.RLock()
+    e.stop_flag = threading.Event()
+    e.sem = threading.Semaphore(5); log = []
+    e.notify = log.append
+    e._submit = lambda a: (e.aktif.__setitem__(a["nama"], 1),
+                           log.append("submit:" + a["nama"]), True)[-1]
+    # jeda/run punya worker hidup palsu
+    class FakeT:
+        def is_alive(self): return True
+    for a in (jed, run, mac, nung):
+        e.aktif[a["nama"]] = 1; e.threads[a["nama"]] = FakeT()
+    d = dash.status_dict(e)
+    by = {a["nama"]: a for a in d["accounts"]}
+    cek("status_dict suspend: tab Suspend bukan STOP/Feedback",
+        by["susp1"]["suspend"] and by["susp1"]["status"] == "SUSPEND"
+        and not by["susp1"]["feedback"]
+        and 1700 < by["susp1"]["jeda_sisa"] <= 1800)
+    msg = e.restart_idle()
+    cek("jalankan ulang: macet/nunggu restart, antri/STOP submit",
+        "mac1" in e.restart_akun and "nung1" in e.restart_akun
+        and "submit:ant1" in log and "submit:stp1" in log)
+    cek("jalankan ulang: jeda/jalan/feedback/suspend tidak diganggu",
+        "jed1" not in e.restart_akun and "run1" not in e.restart_akun
+        and "submit:jed1" not in log and "submit:run1" not in log
+        and "submit:fb1" not in log and "submit:susp1" not in log
+        and susp["checkpoint_recheck_at"] > time.time())
 
 
 print()

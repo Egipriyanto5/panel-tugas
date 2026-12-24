@@ -641,7 +641,7 @@ def format_status(accounts, settings, running, now=None):
             f"{jeda} {bal_s} -> {rt.get('target', '-')}")
         if rt.get("info") and rt.get("status") in (
                 "macet", "STOP", "SESI MATI", "ERROR", "dimatikan",
-                "FEEDBACK"):
+                "FEEDBACK", "SUSPEND"):
             lines.append(f"  ! {rt['info'][:160]}")
     if not accounts:
         lines.append("(belum ada akun, /tambah buat mulai)")
@@ -858,6 +858,7 @@ def normalize_account(row):
         "wd_armed": row.get("wd_armed", True) is not False,
         # Checkpoint rest: hourly auto-recheck schedule.
         "checkpoint_info": row.get("checkpoint_info") or "",
+        "checkpoint_since": row.get("checkpoint_since") or 0,
         "checkpoint_recheck_at":
             row.get("checkpoint_recheck_at") or 0,
         # FeedbackRequired freeze (separate Feedback tab):
@@ -914,16 +915,18 @@ class Engine:
     def _tandai_checkpoint(self, a, info):
         """Park a checkpoint/suspended account for 1 hour."""
         a["checkpoint_info"] = str(info or "")[:300]
+        a["checkpoint_since"] = time.time()
         a["checkpoint_recheck_at"] = time.time() + CHECKPOINT_RECHECK
         a["_rt"].update(
-            status="STOP", target="-",
+            status="SUSPEND", target="-",
             info=(str(info or "")[:200]
                   + " | checkpoint: istirahat 1 jam, "
                     "recheck otomatis"),
             jeda_sampai=a["checkpoint_recheck_at"])
         self.store.save()
         self.notify(
-            f"[{a['nama']}] checkpoint/suspend, istirahat 1 jam, "
+            f"[{a['nama']}] suspend/checkpoint, pindah tab Suspend, "
+            f"istirahat 1 jam, "
             f"recheck otomatis sesudahnya: "
             f"{str(info or '')[:160]}")
 
@@ -1011,12 +1014,14 @@ class Engine:
             due = a.get("checkpoint_recheck_at") or 0
             if not due or due > now:
                 continue
-            if a["_rt"].get("status") not in ("STOP", "macet"):
+            if a["_rt"].get("status") not in ("SUSPEND", "STOP",
+                                               "macet"):
                 continue
-            a["checkpoint_recheck_at"] = 0
-            self.store.save()
+            # Keep checkpoint record (due in past) during the
+            # attempt so account stays in Suspend tab; success
+            # clears it, still-suspended re-parks +1 jam.
             self.notify(
-                f"[{a['nama']}] recheck checkpoint otomatis "
+                f"[{a['nama']}] recheck suspend otomatis "
                 f"(1x percobaan)")
             self.start_account(a["nama"])
             return [a["nama"]]
@@ -1728,9 +1733,9 @@ class Engine:
         if due > time.time():
             # Still resting from checkpoint (e.g. after update):
             # do not attempt until the hourly recheck fires.
-            rt.update(status="STOP", target="-",
+            rt.update(status="SUSPEND", target="-",
                       info=(a.get("checkpoint_info", "")
-                            + " | checkpoint: istirahat 1 jam, "
+                            + " | suspend: istirahat 1 jam, "
                               "recheck otomatis"),
                       jeda_sampai=due)
             return
@@ -1939,6 +1944,7 @@ class Engine:
                     # full jeda below before any next task.
                     rt["macet_count"] = 0
                     a["checkpoint_info"] = ""
+                    a["checkpoint_since"] = 0
                     a["checkpoint_recheck_at"] = 0
                     if a.get("feedback_until"):
                         self._bersihkan_feedback(a)
@@ -2012,11 +2018,17 @@ class Engine:
                     and a.get("enabled", True)
                     and not (a.get("feedback_until") or 0)
                     > time.time()
+                    and not (a.get("checkpoint_recheck_at") or 0)
+                    > time.time()
                     and self.aktif.get(a["nama"]) != self.generation]
             fb_rest = [a for a in self.store.accounts
                        if a.get("enabled", True)
                        and (a.get("feedback_until") or 0)
                        > time.time()]
+            susp_rest = [a for a in self.store.accounts
+                         if a.get("enabled", True)
+                         and (a.get("checkpoint_recheck_at") or 0)
+                         > time.time()]
             mati = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
                     and not a.get("enabled", True)]
@@ -2041,6 +2053,9 @@ class Engine:
                 msg += (f". {len(fb_rest)} akun di tab Feedback "
                         "istirahat, recheck otomatis sesudah "
                         "cooldown.")
+            if susp_rest:
+                msg += (f". {len(susp_rest)} akun di tab Suspend "
+                        "istirahat, recheck otomatis tiap 1 jam.")
             return msg
 
     def start_account(self, nama, _recheck=False):
@@ -2057,6 +2072,8 @@ class Engine:
                 return (f"{a['nama']} belum bisa jalan: {state}. "
                         "Login/import sesi + pasang cookie dulu.")
             a["enabled"] = True
+            a["checkpoint_info"] = ""
+            a["checkpoint_since"] = 0
             a["checkpoint_recheck_at"] = 0
             if not _recheck and a.get("feedback_until"):
                 # Manual COBA LAGI overrides the freeze (Egi's
@@ -2067,7 +2084,7 @@ class Engine:
             rt = a["_rt"]
             if rt.get("status") in ("STOP", "ERROR", "macet",
                                     "dimatikan", "SESI MATI",
-                                    "FEEDBACK"):
+                                    "FEEDBACK", "SUSPEND"):
                 rt.update(status="antri", info="", macet_count=0,
                           jeda_sampai=0)
             self.store.save()
@@ -2093,6 +2110,65 @@ class Engine:
                         "menyala).")
             self._submit(a)
             return f"{a['nama']} mulai jalan, akun lain tetap seperti semula."
+
+    def restart_idle(self):
+        """JALANKAN ULANG: restart only accounts that are not
+        running well (macet/nunggu/penuh/antri-belum-jalan/
+        STOP/ERROR/SELESAI). Running, jeda, cooldown, cap,
+        Feedback cooling and Suspend cooling untouched."""
+        with self.lock:
+            now = time.time()
+            target, dilewati = [], 0
+            for a in list(self.store.accounts):
+                if not a.get("enabled", True) \
+                        or account_state(a) != "LENGKAP":
+                    continue
+                if (a.get("feedback_until") or 0) > now \
+                        or (a.get("checkpoint_recheck_at") or 0) > now:
+                    dilewati += 1
+                    continue
+                st = a["_rt"].get("status") or "antri"
+                hidup = a["nama"] in self.aktif and \
+                    self.threads.get(a["nama"]) is not None and \
+                    self.threads[a["nama"]].is_alive()
+                if st in ("macet", "nunggu", "penuh"):
+                    target.append(a)          # restart worker
+                elif st in ("STOP", "ERROR", "SELESAI") and not hidup:
+                    target.append(a)
+                elif st == "antri" and not hidup:
+                    target.append(a)          # belum jalan
+            if not target:
+                return ("Tidak ada akun macet/nunggu/belum jalan "
+                        "buat dijalankan ulang. Yang jalan, jeda, "
+                        "Feedback dan Suspend tidak diganggu.")
+            if not self.running:
+                self.generation += 1
+                self.sem = threading.Semaphore(
+                    max(1, self.store.settings["paralel"]))
+                self.stop_flag.clear()
+                self.running = True
+                self.store.settings["was_running"] = True
+            nama = []
+            for a in target:
+                a["_rt"].update(status="antri", info="",
+                                macet_count=0, jeda_sampai=0)
+                t = self.threads.get(a["nama"])
+                if t is not None and t.is_alive() \
+                        and a["nama"] in self.aktif:
+                    self.restart_akun.add(a["nama"])
+                    self._stop_event(a["nama"]).set()
+                else:
+                    self._submit(a)
+                nama.append(a["nama"])
+            self.store.save()
+            msg = (f"Jalankan ulang {len(nama)} akun: "
+                   + ", ".join(nama)
+                   + ". Yang lagi jalan/jeda tidak diganggu.")
+            if dilewati:
+                msg += (f" {dilewati} akun Feedback/Suspend "
+                        "istirahat dilewati.")
+            self.notify(msg)
+            return msg
 
     def stop_account(self, nama):
         """Per-account STOP AKUN: switch off + stop only this one,
@@ -2243,7 +2319,8 @@ class Engine:
                   "penuh", "queued", "ok", "login")]
         masalah = [a for a in self.store.accounts
                    if a["_rt"].get("status") in
-                   ("STOP", "SESI MATI", "ERROR", "macet")]
+                   ("STOP", "SESI MATI", "ERROR", "macet",
+                    "FEEDBACK", "SUSPEND")]
         tugas = sum(len([t for t in a["history"] if now - t < 86400])
                     for a in self.store.accounts)
         return ("LAPORAN Panel Tugas\n"
