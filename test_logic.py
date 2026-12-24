@@ -445,6 +445,13 @@ cek("proxy mati/kurang = None",
     and eng.proxy_url(dict(pset, proxy_pass=""), "a") is None
     and eng.proxy_url(dict(pset, proxy_host=""), "a") is None
     and eng.proxy_url(dict(pset, proxy_port=0), "a") is None)
+cek("proxy_missing sebut yang kurang persis",
+    eng.proxy_missing(pset) == []
+    and eng.proxy_missing(dict(pset, proxy_on=False))
+        == ["centang Proxy NYALA belum aktif"]
+    and "password belum tersimpan"
+        in eng.proxy_missing(dict(pset, proxy_pass=""))
+    and "host kosong" in eng.proxy_missing(dict(pset, proxy_host=" ")))
 cek("proxy_public tanpa password",
     "rahasia-dummy" not in json.dumps(eng.proxy_public(pset))
     and eng.proxy_public(pset)["proxy_pass_set"] is True)
@@ -1014,10 +1021,12 @@ cek("UI mockup bersih: hero/alert/stats/tabs/kartu/setting",
          "meta-grid", "Antrean Q", "Sisa target", "stopcard",
          "JALANKAN SEMUA", "JALANKAN ULANG", "GANTI IP",
          "LOGIN SESSIONID", "IMPORT SESI", "EXPORT SEMUA AKUN",
-         "TES PROXY", "SIMPAN SETTING", "EXPORT LOG WD"])
+         "SIMPAN + TES PROXY", "SIMPAN SETTING", "EXPORT LOG WD"])
     and ".tabs{" not in dash.LOGIN_HTML
     and "akun_contoh" not in dash.DASH_HTML
     and "Download HTML" not in dash.DASH_HTML)
+cek("tes proxy simpan form dulu baru tes",
+    "await saveSettings();\n await post(\"/api/proxy-test\"" in dash.DASH_HTML)
 cek("stats id span valid, tidak ada teks literal id=",
     all(f'<span id="st_{k}">0</span>' in dash.DASH_HTML
         for k in ["aktif","jeda","stop","macet","wd"])

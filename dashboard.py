@@ -455,7 +455,7 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <label>Username proxy<input id="s_proxy_user" autocomplete="off" placeholder="username__cr.id"></label>
 <label>Password proxy<input id="s_proxy_pass" type="password" autocomplete="new-password" placeholder="isi password proxy"></label></div>
 <p class="warn" id="proxy_pass_note">Password proxy hanya disimpan di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak mau mengganti yang sudah tersimpan.</p>
-<button class="save" id="proxy_test_btn" type="button" onclick="tesProxy()">TES PROXY (cek IP keluar)</button></div>
+<button class="save" id="proxy_test_btn" type="button" onclick="tesProxy()">SIMPAN + TES PROXY (cek IP keluar)</button></div>
 
 <div class="settings" id="auto-wd"><h2>Auto WD (USDT BEP20)</h2>
 <p class="desc">Balance akun lewat $0.10, panel langsung otomatis withdraw (dibulatkan ke bawah ke sen), tanpa tombol manual. Wallet tujuan diambil otomatis dari wallet terdaftar di akun pr.social itu sendiri. Dicek tiap balance diperbarui, sesudah tugas, tiap CEK, dan berkala tiap 5 menit.</p>
@@ -800,12 +800,13 @@ async function post(path,body){
  const d=await r.json().catch(()=>({}));
  document.getElementById("msg").textContent=d.message||"";
  refresh();
+ return d;
 }
 function control(action){post("/api/control",{action})}
 function akunControl(nama,action){
  post("/api/akun/"+encodeURIComponent(nama)+"/"+action,{});
 }
-function saveSettings(){
+async function saveSettings(){
  const body={};
  for(const k of["paralel","max_jam","max_hari","jeda_menit",
   "proxy_port"])
@@ -818,13 +819,14 @@ function saveSettings(){
  body.wd_auto=document.getElementById("s_wd_auto").checked;
  body.wd_wallet=document.getElementById("s_wd_wallet").value.trim();
  document.getElementById("s_wd_wallet").value="";
- post("/api/settings",body);
+ return post("/api/settings",body);
 }
 async function tesProxy(){
  const btn=document.getElementById("proxy_test_btn");
- btn.disabled=true;btn.textContent="TES PROXY... tunggu";
+ btn.disabled=true;btn.textContent="SIMPAN + TES PROXY... tunggu";
+ await saveSettings();
  await post("/api/proxy-test",{});
- btn.disabled=false;btn.textContent="TES PROXY (cek IP keluar)";
+ btn.disabled=false;btn.textContent="SIMPAN + TES PROXY (cek IP keluar)";
 }
 async function tambahAkun(){
  const btn=document.getElementById("t_btn");
@@ -1126,8 +1128,9 @@ def make_handler(engine, password):
                 if store.settings.get("proxy_on") and not \
                         eng.proxy_url(store.settings):
                     msg += (" PERHATIAN: proxy NYALA tapi belum "
-                            "lengkap (host/port/username/password), "
-                            "jadi belum dipakai.")
+                            "bisa dipakai: " + ", ".join(
+                                eng.proxy_missing(store.settings))
+                            + ".")
                 elif store.settings.get("proxy_on"):
                     msg += " Proxy NYALA (sticky per akun)."
                 record_event(msg)
@@ -1194,9 +1197,10 @@ def tes_proxy(engine):
     Credentials never logged or returned."""
     url = eng.proxy_url(engine.store.settings)
     if not url:
-        return ("Proxy belum lengkap / masih MATI. Isi host, port, "
-                "username, password, centang Proxy NYALA, lalu "
-                "SIMPAN SETTING dulu.")
+        kurang = eng.proxy_missing(engine.store.settings)
+        return ("Proxy belum bisa dipakai: " + ", ".join(kurang)
+                + ". Perbaiki di Setting > Proxy, lalu tekan "
+                  "SIMPAN + TES PROXY.")
     try:
         import requests
         r = requests.get("https://api.ipify.org",

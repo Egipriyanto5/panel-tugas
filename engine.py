@@ -102,6 +102,28 @@ def sticky_user(base_user, nama, salt=0):
     return f"{u}__sessid.{sid};sessttl.60"
 
 
+def proxy_missing(settings):
+    """Labels of what stops the proxy being used (empty = ready).
+    Lets the dashboard say exactly what is missing instead of a
+    generic 'belum lengkap' when the form was already filled."""
+    kurang = []
+    if not settings.get("proxy_on"):
+        kurang.append("centang Proxy NYALA belum aktif")
+    if not _clean_field(settings.get("proxy_host")):
+        kurang.append("host kosong")
+    try:
+        port = int(settings.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not (0 < port < 65536):
+        kurang.append("port tidak valid")
+    if not _clean_field(settings.get("proxy_user")):
+        kurang.append("username kosong")
+    if not str(settings.get("proxy_pass") or "").strip():
+        kurang.append("password belum tersimpan")
+    return kurang
+
+
 def proxy_url(settings, nama=None, salt=0):
     """Sticky proxy URL for one account, or None when off/incomplete.
     nama=None -> sessid 'tes' (exit-IP test, never collides).
