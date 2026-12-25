@@ -169,7 +169,8 @@ _ROTASI_IP = re.compile(
 _JANGAN_ROTASI = re.compile(
     r"FeedbackRequired|AccountSuspended|ChallengeRequired"
     r"|LoginRequired|PleaseWaitFewMinutes|feedback_required"
-    r"|challenge_required", re.IGNORECASE)
+    r"|challenge_required|checkpoint|account_disabled"
+    r"|ditangguhkan|dinonaktifkan", re.IGNORECASE)
 
 
 def perlu_ganti_ip(info):
@@ -184,9 +185,16 @@ def perlu_ganti_ip(info):
 # another hour. Never hammer (AccountSuspended used to fall into
 # macet and retry every 60s).
 CHECKPOINT_RECHECK = 3600
+CEK_SESI_INTERVAL = 180  # pre-claim IG health check throttle
 _CHECKPOINT = re.compile(
     r"AccountSuspended|ChallengeRequired|challenge_required"
-    r"|checkpoint|account.{0,20}suspend|suspend.{0,20}account",
+    r"|checkpoint|account_disabled|disabled_account"
+    r"|suspended_account|user_suspended"
+    r"|account.{0,30}suspend|suspend.{0,30}account"
+    r"|account.{0,30}disabled|disabled.{0,30}account"
+    r"|your account has been"
+    r"|akun.{0,30}(ditangguhkan|dinonaktifkan|diblokir|suspend)"
+    r"|(ditangguhkan|dinonaktifkan).{0,30}akun",
     re.IGNORECASE)
 
 
@@ -1517,6 +1525,10 @@ class Engine:
         forbidden ids. Pages deeper (up to 9) while fewer than 5
         clean tasks found; [] when nothing qualifies anywhere --
         caller rests (nunggu) instead of claiming penuh tasks."""
+        # Suspend/feedback resting: never even fetch/claim tasks.
+        if (a.get("checkpoint_recheck_at") or 0) > time.time() \
+                or (a.get("feedback_until") or 0) > time.time():
+            return []
         follow, like, gagal = [], [], None
         # Feedback recheck: offending action stays disabled for
         # the first attempt (best practices); only if no other
@@ -1576,6 +1588,16 @@ class Engine:
         follow, Q/progress stayed 0, 3 follows in a row.)"""
         row, tid = tugas["row"], tugas["row"].get("id")
         executed = False
+        # Parked while a task was pending: do NOT claim (/start)
+        # or follow. Berhenti total sampai recheck/manual.
+        if (a.get("checkpoint_recheck_at") or 0) > time.time():
+            a["_rt"]["info"] = (a.get("checkpoint_info")
+                                or "AccountSuspended")
+            return "suspend", False
+        if (a.get("feedback_until") or 0) > time.time():
+            a["_rt"]["info"] = (a.get("feedback_message")
+                                or "FeedbackRequired")
+            return "stop", False
         with self.lock:
             pemilik = self.task_inflight.get(tid)
             if pemilik and pemilik != a["nama"]:
@@ -1655,6 +1677,11 @@ class Engine:
                 # 429 / dead proxy connection: IP problem, not
                 # account. Caller rotates IP + retries same task.
                 # FeedbackRequired/challenge stay STOP/rest.
+                gabungan = (str(fr.get("info") or "") + " "
+                            + str(fr.get("feedback_message") or ""))
+                if fr.get("status") == "suspend" \
+                        or is_checkpoint(gabungan):
+                    return "suspend", False
                 if perlu_ganti_ip(fr.get("info")):
                     return "ganti_ip", False
                 return ("stop" if fr.get("status") == "stop"
@@ -1784,13 +1811,20 @@ class Engine:
                               jeda_sampai=0)
                     return
                 rt.update(status="login", jeda_sampai=0)
+            if sesi.get("status") == "suspend":
+                self._tandai_checkpoint(
+                    a, sesi.get("info") or "AccountSuspended")
+                return
             if sesi.get("status") == "macet":
-                if is_feedback(sesi.get("info")):
+                gabungan = (str(sesi.get("info") or "") + " "
+                            + str(sesi.get("feedback_message")
+                                  or ""))
+                if is_feedback(gabungan):
                     self._tandai_feedback(
                         a, sesi.get("info", ""),
                         message=sesi.get("feedback_message", ""))
                     return
-                if is_checkpoint(sesi.get("info")):
+                if is_checkpoint(gabungan):
                     self._tandai_checkpoint(a, sesi.get("info", ""))
                     return
                 rt.update(status="macet", info=sesi.get("info", ""))
@@ -1806,12 +1840,66 @@ class Engine:
                             f"pakai /tambah")
                 return
             a["sesi_mati"] = False
+            if a.get("checkpoint_recheck_at"):
+                # Recheck lolos: balik tab Akun sekarang, tidak
+                # menunggu tugas pertama sukses.
+                a["checkpoint_info"] = ""
+                a["checkpoint_since"] = 0
+                a["checkpoint_recheck_at"] = 0
+                self.notify(f"[{a['nama']}] suspend selesai, "
+                            "balik ke tab Akun dan jalan lagi")
             self.store.save()
             self.show_profile(a)
             s = self.store.settings
             pending = None   # claimed task to finish before any new claim
             rotasi = 0       # auto IP rotations for the pending task
+            cek_pertama = True
+            cek_terakhir = time.time()
             while not self._berhenti(a, gen):
+                # Cek kesehatan IG sebelum claim/follow berikutnya
+                # (suspend bisa datang di tengah jalan; cek awal
+                # saja tidak cukup -- Egi 25 Des). Iterasi pertama
+                # sudah dicek di atas.
+                if not cek_pertama and \
+                        time.time() - cek_terakhir > CEK_SESI_INTERVAL:
+                    cek_terakhir = time.time()
+                    rt.update(status="login", target="-",
+                              jeda_sampai=0)
+                    sesi2 = ig.check_account(
+                        a, proxy=self.proxy_url_for(a))
+                    if sesi2.get("settings"):
+                        a["settings"] = sesi2["settings"]
+                    gab2 = (str(sesi2.get("info") or "") + " "
+                            + str(sesi2.get("feedback_message")
+                                  or ""))
+                    if sesi2.get("status") == "suspend" \
+                            or is_checkpoint(gab2):
+                        self._tandai_checkpoint(
+                            a, sesi2.get("info")
+                            or "AccountSuspended")
+                        return
+                    if is_feedback(gab2):
+                        self._tandai_feedback(
+                            a, sesi2.get("info", ""),
+                            message=sesi2.get(
+                                "feedback_message", ""))
+                        return
+                    if sesi2.get("status") == "mati":
+                        a["sesi_mati"] = True
+                        rt.update(
+                            status="SESI MATI",
+                            info="session IG mati, login ulang")
+                        self.store.save()
+                        return
+                    if sesi2.get("status") != "aktif":
+                        # Network/429: jangan claim dulu.
+                        rt.update(status="macet",
+                                  info=sesi2.get("info", ""),
+                                  jeda_sampai=time.time() + 60)
+                        if not self._sleep(60, a, gen):
+                            break
+                        continue
+                cek_pertama = False
                 state, wait = cap_wait(a["history"], time.time(),
                                        s["max_jam"], s["max_hari"])
                 if state == "hari":
@@ -1927,13 +2015,19 @@ class Engine:
                         break
                     if hasil == "ganti_ip":
                         hasil = "macet"   # rotasi habis: macet biasa
+                    if hasil == "suspend" and not executed:
+                        self._tandai_checkpoint(a, rt["info"])
+                        return
+                    gabungan = (str(rt.get("info") or "") + " "
+                                + str(rt.get("feedback_message")
+                                      or ""))
                     if hasil in ("stop", "macet") and not executed \
-                            and is_feedback(rt["info"]):
+                            and is_feedback(gabungan):
                         self._tandai_feedback(
                             a, rt["info"], action=tugas["action"],
                             message=rt.get("feedback_message", ""))
                         return
-                    if hasil == "stop" and is_checkpoint(rt["info"]):
+                    if hasil == "stop" and is_checkpoint(gabungan):
                         self._tandai_checkpoint(a, rt["info"])
                         return
                     if hasil == "stop":
@@ -1943,7 +2037,7 @@ class Engine:
                                     f"{rt['info'][:200]}")
                         return
                     if hasil == "macet" and not executed \
-                            and is_checkpoint(rt["info"]):
+                            and is_checkpoint(gabungan):
                         self._tandai_checkpoint(a, rt["info"])
                         return
                     if hasil == "macet" and not executed:

@@ -1323,6 +1323,87 @@ with tempfile.TemporaryDirectory() as td:
         and susp["checkpoint_recheck_at"] > time.time())
 
 
+
+# Deteksi suspend total (Egi 25 Des: suspend masih follow+claim)
+import ig as igmod
+cek("suspend variants EN/ID/error_type terdeteksi",
+    eng.is_checkpoint("ClientError: Your account has been disabled")
+    and eng.is_checkpoint("Akun Anda ditangguhkan sementara")
+    and eng.is_checkpoint("account_disabled")
+    and eng.is_checkpoint("checkpoint_required")
+    and not eng.is_checkpoint("ClientConnectionError timeout")
+    and igmod.is_suspend_error("AccountSuspended", "")
+    and igmod.is_suspend_error("ClientError", "akun dinonaktifkan")
+    and igmod.is_suspend_error(last_json={"challenge": {"x": 1}})
+    and igmod.is_suspend_error(last_json={"user": {"is_active": False}})
+    and not igmod.is_suspend_error("ClientError", "media not found")
+    and "AccountSuspended" in igmod.STOP_EXCEPTIONS
+    and not eng.perlu_ganti_ip("AccountSuspended 429"))
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account(
+        {"nama": "suspX", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 123})
+    acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc)
+    st.settings.update(paralel=5, jeda_menit=6)
+    e = eng.Engine(st, lambda t: None)
+    e.show_profile = lambda a, force=False: None
+    e._sleep = lambda sec, a=None, gen=None: (
+        acc.__setitem__("history",
+                        [t - sec for t in acc["history"]]), True)[-1]
+    posts, claims = [], []
+    e._post = lambda a, path, body=None: (
+        posts.append(path),
+        {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"code": "queued"})[-1]
+    def tugas_susp(a):
+        claims.append(len(claims) + 1)
+        return [{"row": {"id": claims[-1], "target": "@t",
+                         "reward": 1}, "action": "follow"}]
+    e._ambil_tugas = tugas_susp
+    # 1) action suspend -> parkir, tidak claim tugas ke-2
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
+    eng.ig.do_action = lambda act, target, a, proxy=None: {
+        "status": "suspend",
+        "info": "AccountSuspended: follow tidak terverifikasi"}
+    e._jalan_isi(acc, e.generation)
+    cek("action suspend: parkir Suspend, 1 claim saja, Q kosong",
+        acc["_rt"]["status"] == "SUSPEND" and claims == [1]
+        and acc["queue"] == [] and acc["history"] == []
+        and acc["checkpoint_recheck_at"] > time.time())
+    # 2) sudah parkir: _kerjakan/_ambil_tugas tidak claim apa pun
+    posts.clear()
+    hasil, executed = e._kerjakan(
+        acc, {"row": {"id": 99, "target": "@x"}, "action": "follow"},
+        "@x")
+    cek("parkir suspend: _kerjakan/_ambil_tugas nol claim",
+        (hasil, executed) == ("suspend", False) and posts == []
+        and eng.Engine._ambil_tugas(e, acc) == [])
+    # 3) suspend datang di tengah jalan: cek pra-claim menangkap,
+    #    tugas ke-2 tidak pernah di-claim
+    acc["checkpoint_info"] = ""; acc["checkpoint_since"] = 0
+    acc["checkpoint_recheck_at"] = 0
+    acc["enabled"] = True; acc["history"] = []; acc["queue"] = []
+    acc["claimed"] = []; claims.clear(); posts.clear()
+    cek_seq = [{"status": "aktif"},
+               {"status": "suspend", "info": "AccountSuspended"}]
+    eng.ig.check_account = lambda a, proxy=None: cek_seq.pop(0)
+    eng.ig.do_action = lambda act, target, a, proxy=None: {
+        "status": "ok", "info": "follow OK"}
+    lama_interval = eng.CEK_SESI_INTERVAL
+    eng.CEK_SESI_INTERVAL = -1
+    try:
+        e._jalan_isi(acc, e.generation)
+    finally:
+        eng.CEK_SESI_INTERVAL = lama_interval
+    cek("suspend tengah jalan: pra-claim parkir, claim cuma 1",
+        acc["_rt"]["status"] == "SUSPEND" and claims == [1]
+        and acc["queue"] == [1]
+        and sum(1 for x in posts if x.endswith("/start")) == 1)
+
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

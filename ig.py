@@ -23,6 +23,7 @@ STOP_EXCEPTIONS = (
     "FeedbackRequired",
     "PleaseWaitFewMinutes",
     "ChallengeRequired",
+    "AccountSuspended",
     "LoginRequired",
     "ClientThrottledError",
     "RateLimitError",
@@ -164,6 +165,58 @@ def _feedback_message(cl, exc=None):
                 if v:
                     return str(v)[:500]
     return ""
+
+
+# Suspend/checkpoint variants (Egi 25 Des: akun suspend masih
+# follow + claim tugas). IG surfaces this many ways: exception
+# AccountSuspended/ChallengeRequired, error_type
+# challenge_required/checkpoint_required/account_disabled, and
+# EN/ID wording ("account has been disabled", "akun Anda
+# ditangguhkan/dinonaktifkan"). All = berhenti total, parkir
+# tab Suspend, jangan claim tugas lagi.
+_SUSPEND_RE = re.compile(
+    r"AccountSuspended|ChallengeRequired|challenge_required"
+    r"|checkpoint|account_disabled|disabled_account"
+    r"|suspended_account|user_suspended|account.{0,30}suspend"
+    r"|suspend.{0,30}account|account.{0,30}disabled"
+    r"|disabled.{0,30}account|your account has been"
+    r"|akun.{0,30}(ditangguhkan|dinonaktifkan|diblokir|suspend)"
+    r"|(ditangguhkan|dinonaktifkan).{0,30}akun",
+    re.IGNORECASE)
+
+
+def _json_suspend_signal(obj, depth=0):
+    """Suspend/challenge markers inside client.last_json."""
+    if depth > 6:
+        return False
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            lk = str(k).lower()
+            if lk in ("challenge", "checkpoint") and v:
+                return True
+            if lk in ("is_active", "is_enabled") and v is False:
+                return True
+            if lk in ("disabled", "suspended", "is_disabled",
+                      "is_suspended") and v:
+                return True
+            if lk in ("error_type", "error", "message",
+                      "feedback_message", "title") and \
+                    _SUSPEND_RE.search(str(v or "")):
+                return True
+            if _json_suspend_signal(v, depth + 1):
+                return True
+    elif isinstance(obj, list):
+        return any(_json_suspend_signal(v, depth + 1) for v in obj)
+    return False
+
+
+def is_suspend_error(name="", message="", last_json=None):
+    """True = akun suspend/checkpoint: stop total, no claim."""
+    if name in ("AccountSuspended", "ChallengeRequired"):
+        return True
+    if _SUSPEND_RE.search(f"{name} {message or ''}"):
+        return True
+    return _json_suspend_signal(last_json)
 
 
 def _extract(cl, status, info="", feedback_message=""):
@@ -574,10 +627,28 @@ def check_session(settings_json, device_json, session_json,
             return json.dumps({"ok": True, "status": "mati",
                                "info": "tidak ada sessionid"})
         cl.account_info()
+        if is_suspend_error(last_json=getattr(cl, "last_json", None)):
+            return json.dumps({
+                "ok": True, "status": "suspend",
+                "info": "AccountSuspended: sinyal suspend/"
+                        "checkpoint di respons IG",
+                "feedback_message": _scrub(
+                    _feedback_message(cl), _proxy_secrets(proxy),
+                    500)})
         return _extract(cl, "aktif")
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
-        if name in ("LoginRequired", "ChallengeRequired"):
+        if is_suspend_error(name, str(e),
+                            getattr(locals().get("cl"), "last_json",
+                                    None)):
+            return json.dumps({
+                "ok": True, "status": "suspend",
+                "info": _scrub(f"{name}: {e}",
+                               _proxy_secrets(proxy)),
+                "feedback_message": _scrub(
+                    _feedback_message(locals().get("cl"), e),
+                    _proxy_secrets(proxy), 500)})
+        if name == "LoginRequired":
             return json.dumps({"ok": True, "status": "mati",
                                "info": name})
         return json.dumps({
@@ -609,16 +680,61 @@ def action(act, target, settings_json, device_json, session_json,
                           proxy)
         if act == "like":
             pk = _media_pk(cl, target)
-            cl.media_like(pk)
+            liked = cl.media_like(pk)
+            if not liked:
+                # False can mean already-liked OR silently blocked
+                # (suspend). Verify before counting it as done.
+                try:
+                    info_m = cl.media_info(pk)
+                except Exception as e:  # noqa: BLE001
+                    if is_suspend_error(
+                            type(e).__name__, str(e),
+                            getattr(cl, "last_json", None)):
+                        raise
+                    return _extract(
+                        cl, "macet",
+                        "like tidak terverifikasi, retry tugas sama")
+                if not getattr(info_m, "has_liked", False):
+                    return _extract(
+                        cl, "suspend",
+                        "AccountSuspended: like tidak terverifikasi "
+                        "(has_liked=False), akun mungkin suspend/"
+                        "dibatasi, berhenti total")
             return _extract(cl, "ok", "like OK")
         username = (target or "").strip().lstrip("@")
-        followed = cl.user_follow(cl.user_id_from_username(username))
-        # user_follow False = already following; pr.social check decides.
-        info = "follow OK" if followed else "sudah follow"
-        return _extract(cl, "ok", info)
+        uid = cl.user_id_from_username(username)
+        followed = cl.user_follow(uid)
+        # Verify the follow really landed. Suspended accounts can
+        # return False / no-op while the old code counted "sudah
+        # follow" as success and kept claiming tasks (Egi 25 Des).
+        try:
+            fr = cl.user_friendship(uid)
+        except Exception as e:  # noqa: BLE001
+            if is_suspend_error(type(e).__name__, str(e),
+                                getattr(cl, "last_json", None)):
+                raise
+            if followed:
+                return _extract(cl, "ok", "follow OK")
+            return _extract(
+                cl, "macet",
+                "follow tidak terverifikasi, retry tugas sama")
+        if getattr(fr, "following", False) or \
+                getattr(fr, "outgoing_request", False):
+            return _extract(cl, "ok",
+                            "follow OK" if followed
+                            else "sudah follow/request terkirim")
+        return _extract(
+            cl, "suspend",
+            "AccountSuspended: follow tidak terverifikasi "
+            "(following=False), akun mungkin suspend/dibatasi, "
+            "berhenti total")
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
-        kind = "stop" if name in STOP_EXCEPTIONS else "macet"
+        if is_suspend_error(name, str(e),
+                            getattr(cl, "last_json", None)):
+            kind = "suspend"
+        else:
+            kind = "stop" if name in STOP_EXCEPTIONS else "macet"
         info = _scrub(f"{name}: {e}", _proxy_secrets(proxy))
         fb_msg = _scrub(_feedback_message(cl, e),
                         _proxy_secrets(proxy), 500)
