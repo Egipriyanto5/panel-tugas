@@ -66,8 +66,8 @@ DEFAULT_SETTINGS = {
     "wd_wallet": "",
     "wd_auto_v2": False,
     "circuit_until": 0,   # fleet circuit breaker (epoch)
-    "canary_nama": "",    # satu canary global saat circuit (v8)
-    "canary_until": 0,    # observasi canary 24 jam (epoch)
+    "canary_nama": "",    # legacy v8, tidak dipakai v10
+    "canary_until": 0,    # legacy v8, tidak memblokir (v10)
 }
 
 
@@ -221,12 +221,12 @@ RATE_LIMIT_REST = 6 * 3600     # 429: istirahat 6 jam, tanpa rotasi/retry
 ATTEMPT_MAX_JAM = 3            # budget percobaan tulis IG /akun/jam
 ATTEMPT_MAX_HARI = 30          # budget percobaan tulis IG /akun/hari
 ATTEMPT_GLOBAL_JAM = 9         # budget percobaan tulis IG fleet/jam
-PARALEL_MAX = 3                # cap keras worker serentak (v7)
+PARALEL_MAX = 100              # v10: paralel bebas diatur user
 STAGGER_MIN, STAGGER_MAX = 120, 300  # jeda awal worker 2-5 menit
 CIRCUIT_THRESHOLD = 3          # >=3 suspend/feedback/429 per jam...
 CIRCUIT_WINDOW = 3600
-CIRCUIT_REST = 6 * 3600        # ...fleet istirahat 6 jam
-CANARY_OBSERVASI = 24 * 3600   # 1 canary global, observasi 24 jam
+CIRCUIT_REST = 6 * 3600        # ...info circuit (v10 tidak memblokir)
+CANARY_OBSERVASI = 0           # v10: kunci canary dihapus
 IMPORT_MAX_BYTES = 5 * 1024 * 1024
 IMPORT_MAX_ACCOUNTS = 500
 
@@ -1713,7 +1713,10 @@ class Engine:
                   "(fail-closed). Lengkapi di Setting dulu.")
 
     def _circuit_until(self):
-        return _num(self.store.settings.get("circuit_until"))
+        """v10: circuit breaker hanya info/log, TIDAK memblokir.
+        Egi: ini kerjaan utama, JALANKAN SEMUA/Jalankan Ulang
+        tidak boleh ditahan. Nilai tersimpan tetap untuk info."""
+        return 0
 
     def _evaluasi_circuit(self, now=None):
         """Circuit breaker fleet dari cluster insiden: >=3 akun
@@ -1740,30 +1743,24 @@ class Engine:
                 ujung, jumlah = cluster[-1], len(cluster)
         if ujung:
             sampai = ujung + CIRCUIT_REST
-            if sampai > now and sampai > self._circuit_until():
+            if sampai > now and sampai > _num(self.store.settings.get("circuit_until")):
                 self.store.settings["circuit_until"] = sampai
                 try:
                     self.store.save()
                 except Exception:
                     pass
                 self.notify(
-                    f"CIRCUIT BREAKER: {jumlah} akun kena "
-                    "suspend/feedback/429 dalam 1 jam, fleet "
-                    "istirahat 6 jam. Jangan COBA LAGI massal.")
+                    f"INFO CIRCUIT: {jumlah} akun kena "
+                    "suspend/feedback/429 dalam 1 jam. "
+                    "Fleet TIDAK ditahan (v10), tetap jalan.")
         return self._circuit_until()
 
     def _catat_sinyal_buruk(self):
         self._evaluasi_circuit()
 
     def _canary_aktif(self, now=None):
-        """(nama, until) canary global yang masih observasi,
-        atau ("", 0). Satu saja: COBA LAGI akun lain ditolak
-        sampai observasi 24 jam selesai."""
-        now = time.time() if now is None else now
-        nama = self.store.settings.get("canary_nama")
-        sampai = _num(self.store.settings.get("canary_until"))
-        if isinstance(nama, str) and nama and sampai > now:
-            return nama, sampai
+        """v10: kunci canary 24 jam DIHAPUS atas perintah Egi.
+        canary_nama/until lama tidak memblokir apa pun."""
         return "", 0
 
     def _tandai_rate_limit(self, a, info):
@@ -2010,7 +2007,7 @@ class Engine:
         """Cek IP keluar proxy akun ini (api.ipify lewat proxy
         sticky akun, BUKAN request IG) lalu cache 50 menit.
         Hanya dipanggil saat worker akun benar-benar jalan
-        (paralel maks 3), tidak pernah massal dari dashboard.
+        (paralel sesuai Setting), tidak massal dari dashboard.
         Gagal -> cache lama dibiarkan kedaluwarsa sendiri."""
         if not force:
             ip = proxy_ip_cache(a)
@@ -3923,7 +3920,7 @@ class Engine:
             if self._circuit_until() > time.time():
                 return ("Circuit breaker aktif: fleet istirahat "
                         "sampai cooldown selesai. COBA LAGI "
-                        "manual 1 akun saja kalau mau canary.")
+                        "COBA LAGI manual per akun tetap boleh.")
             if not self.running:
                 self.generation += 1     # invalidate lingering workers
                 self._sem_baru()
@@ -4013,13 +4010,12 @@ class Engine:
                         "(24 jam): COBA LAGI akun lain ditolak "
                         "sampai observasi selesai.")
             if self._circuit_until() > time.time() and not _recheck:
-                # Manual 1 akun = canary TUNGGAL global (v8):
-                # persisten 24 jam, bukan bypass per klik.
+                # v10: COBA LAGI manual boleh jalan meski circuit
+                # aktif, tanpa kunci canary 24 jam. Bypass hanya
+                # akun ini; JALANKAN massal tetap ditahan circuit.
                 a["_canary"] = True
-                if canary != a["nama"]:
-                    self.store.settings["canary_nama"] = a["nama"]
-                    self.store.settings["canary_until"] = \
-                        time.time() + CANARY_OBSERVASI
+                self.store.settings["canary_nama"] = ""
+                self.store.settings["canary_until"] = 0
             a["enabled"] = True
             if not _recheck:
                 # Manual COBA LAGI overrides the freeze (Egi's
@@ -4074,7 +4070,7 @@ class Engine:
             if self._circuit_until() > time.time():
                 return ("Circuit breaker aktif, Jalankan Ulang "
                         "massal ditahan. COBA LAGI manual 1 akun "
-                        "saja kalau mau canary.")
+                        "per akun tetap boleh.")
             now = time.time()
             target, dilewati = [], 0
             for a in list(self.store.accounts):

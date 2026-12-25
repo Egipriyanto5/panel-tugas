@@ -187,7 +187,7 @@ Telegram diisi).
    48 jam di tab Suspend TANPA auto-recheck write — perbaiki
    manual di Ig Hub / COBA LAGI sesudahnya. Proxy NYALA tapi
    belum lengkap = panel tidak jalan sama sekali (fail-closed,
-   tidak direct IP VPS). Paralel maks 3 akun, stagger awal
+   tidak direct IP VPS). Paralel bebas diatur di Setting (mis. 50), stagger awal
    2-5 menit, budget percobaan tulis IG 3/jam + 30/hari per
    akun (gagal ikut dihitung, persisten), fleet 9/jam.
    >=3 akun kena suspend/feedback/429 dalam 1 jam = circuit
@@ -195,9 +195,9 @@ Telegram diisi).
    lama di data tersimpan saat panel baru nyala). Suspend lama
    dari versi sebelumnya dimigrasi ke istirahat 48 jam dan
    sesudahnya manual-only: tidak pernah jalan otomatis lagi,
-   hanya COBA LAGI manual. Saat circuit aktif, COBA LAGI
-   manual hanya boleh 1 akun canary global dengan observasi
-   24 jam; akun lain ditolak sampai observasi selesai.
+   hanya COBA LAGI manual. v10: kunci canary 24 jam dihapus;
+   saat circuit aktif JALANKAN massal ditahan, tapi COBA LAGI
+   manual per akun tetap boleh jalan.
    Card tiap akun menampilkan IP keluar proxy-nya (dicek
    lewat proxy akun itu saat worker-nya jalan, cache 50
    menit; belum pernah jalan = "belum dicek").
@@ -271,7 +271,7 @@ Kirim `/start` ke bot kamu. Perintah utama:
 - `/cookie <username>` — pasang/ganti cookie akun itu.
 - `/hapus <username>` — hapus akun (ada tombol konfirmasi).
 - `/cek` — paksa update balance/A/R sekarang.
-- `/paralel 3` — berapa akun jalan bareng (default 3, maks keras 3).
+- `/paralel 50` — berapa akun jalan bareng (bebas diatur user).
 - `/batas jam 10`, `/batas hari 240`, `/batas jeda 6` — batas tugas
   per jam, per hari, jeda antar tugas (menit). Sama seperti aplikasi.
 - `/laporan_jam 1` — laporan otomatis tiap 1 jam. `0` = mati.

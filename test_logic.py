@@ -2483,9 +2483,9 @@ cek("proxy fail-closed: on tapi pass kosong = blocked",
 cek("IG_ACCOUNT_GONE: checkpoint/freeze, bukan macet",
     eng.is_checkpoint("start: IG_ACCOUNT_GONE")
     and not eng.perlu_ganti_ip("start: IG_ACCOUNT_GONE"))
-cek("paralel default + cap keras 3, stagger 2-5 menit",
+cek("v10 paralel bebas user (setting 50 dihormati), stagger 2-5 menit",
     eng.DEFAULT_SETTINGS["paralel"] == 3
-    and eng.PARALEL_MAX == 3
+    and eng.PARALEL_MAX >= 50
     and (eng.STAGGER_MIN, eng.STAGGER_MAX) == (120, 300))
 cek("suspend recheck 48 jam", eng.CHECKPOINT_RECHECK == 48 * 3600)
 with tempfile.TemporaryDirectory() as td:
@@ -2522,9 +2522,9 @@ with tempfile.TemporaryDirectory() as td:
         x["checkpoint_since"] = time.time()
         st.accounts.append(x)
     e._catat_sinyal_buruk()
-    cek("circuit breaker: 3 suspend/jam -> fleet istirahat 6 jam",
-        e._circuit_until() > time.time() + 20000
-        and "Circuit breaker" in e.start())
+    cek("v10 circuit info saja: 3 suspend/jam tidak menahan start",
+        e._circuit_until() == 0
+        and "Circuit breaker" not in e.start())
     cek("suspend: tidak ada auto-recheck write",
         e._recheck_checkpoint_once() == [])
     # attempt_history persisten lewat save/load
@@ -2585,36 +2585,32 @@ with tempfile.TemporaryDirectory() as td:
     e = eng.Engine(st, lambda t: None)
     _submit = []
     e._submit = lambda a: _submit.append(a["nama"]) or True
-    cek("v8 circuit: insiden lama mengunci fleet saat load",
-        e._circuit_until() > _now + 5 * 3600
-        and "Circuit breaker" in e.start()
-        and _submit == [])
-    cek("v8 canary: manual pertama jadi canary tunggal",
+    cek("v10 circuit info saja: insiden lama tidak mengunci load",
+        e._circuit_until() == 0
+        and "Circuit breaker" not in e.start())
+    cek("v10 canary dihapus: manual pertama jalan, tanpa kunci",
         "mulai jalan" in e.start_account("can1")
-        and st.settings["canary_nama"] == "can1"
-        and st.settings["canary_until"] > _now + 23 * 3600)
+        and not st.settings.get("canary_nama")
+        and not st.settings.get("canary_until"))
     _can2 = st.find("can2")
-    cek("v8 canary: COBA LAGI akun lain ditolak, freeze utuh",
-        "ditolak" in e.start_account("can2")
-        and _can2["enabled"] is False
-        and _can2["feedback_until"] > _now
-        and _submit == ["can1"])
-    cek("v8 canary: start massal + Jalankan Ulang ditahan",
-        "canary" in e.start()
-        and "canary" in e.restart_idle()
-        and _submit == ["can1"])
+    cek("v10 canary dihapus: COBA LAGI akun lain juga boleh",
+        "mulai jalan" in e.start_account("can2")
+        and _submit[-2:] == ["can1", "can2"])
+    cek("v10 circuit longgar: start massal + Jalankan Ulang jalan",
+        "Circuit breaker" not in e.start()
+        and "Circuit breaker" not in e.restart_idle())
+    # legacy canary lama di state tidak memblokir sesudah restart
+    st.settings["canary_nama"] = "can1"
+    st.settings["canary_until"] = _now + 24 * 3600
     st.save()
     st2 = eng.Store(os.path.join(td, "accounts.json"))
     e2 = eng.Engine(st2, lambda t: None)
     e2._submit = lambda a: _submit.append(a["nama"]) or True
-    cek("v8 canary: persisten sesudah restart panel",
-        "ditolak" in e2.start_account("can2")
-        and _submit == ["can1"])
-    st2.settings["canary_until"] = _now - 1
-    st2.settings["circuit_until"] = _now + 3600
-    cek("v8 canary: observasi lewat, canary baru boleh",
+    cek("v10 canary lama persisten tidak memblokir COBA LAGI",
         "mulai jalan" in e2.start_account("can2")
-        and st2.settings["canary_nama"] == "can2")
+        and _submit[-1] == "can2")
+    cek("v10 paralel setting 50 tidak dipotong semaphore",
+        eng.PARALEL_MAX >= 50)
 with tempfile.TemporaryDirectory() as td:
     JAM.reset()
     _now = time.time()
