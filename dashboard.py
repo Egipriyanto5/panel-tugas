@@ -228,6 +228,7 @@ def status_dict(engine):
             "feedback_count": int(a.get("feedback_count") or 0),
             "feedback_message": (a.get("feedback_message")
                                  or a.get("feedback_info") or ""),
+            "proxy_ip": eng.proxy_ip_cache(a),
         })
     return {
         "running": bool(engine.running),
@@ -354,6 +355,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .bar{height:8px;border-radius:999px;background:#232d3d;overflow:hidden}.bar i{display:block;height:100%;border-radius:999px;background:var(--mint);transition:width .6s}
 .meta-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
 .meta{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+.ipline{margin-top:8px;font-size:12.5px;color:var(--muted);font-weight:600}
 .meta .k{color:var(--faint);font-size:11.5px;font-weight:600}.meta .v{font-size:14px;font-weight:700;margin-top:1px}
 .detail{margin-top:14px;cursor:default}
 .target{color:var(--muted);font-size:13.5px;margin-top:6px;word-break:break-word}.target b{color:var(--text)}
@@ -730,6 +732,7 @@ function renderAccounts(d){
      <div class="meta"><div class="k">Sisa target</div><div class="v">${sisa} tugas</div></div>
      <div class="meta"><div class="k">Disetujui / Review</div><div class="v">A${a.a>=0?a.a:"-"} / R${a.r>=0?a.r:"-"}</div></div>
     </div>
+    <div class="ipline">🌐 IP proxy: ${a.proxy_ip?esc(a.proxy_ip):"belum dicek"}</div>
     ${open?`<div class="detail">
     ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
     ${wd?'<span class="wdbadge">SIAP WD</span>':""}
@@ -852,7 +855,7 @@ async function refresh(){
   if(nSusp){document.getElementById("susp_alert_title").textContent=
     nSusp+" akun suspend / checkpoint";
    document.getElementById("susp_alert_text").textContent=
-    "Istirahat total, recheck otomatis tiap 1 jam. Perbaiki manual di Ig Hub kalau tetap kena.";}
+    "Istirahat total 48 jam, tanpa auto-recheck. Perbaiki manual di Ig Hub / COBA LAGI sesudahnya.";}
   document.getElementById("wd_ready").textContent=nWd+" akun";
   const cnt=f=>d.accounts.filter(f).length;
   document.getElementById("st_aktif").textContent=
@@ -1699,6 +1702,12 @@ def _tambah_akun_inner(engine, body, _guarded=False):
         a = eng.normalize_account({"nama": username})
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
                     "jeda_sampai": 0, "macet_count": 0}
+    kurang = eng.proxy_blocked(store.settings)
+    if kurang:
+        return ("Login ditahan (fail-closed): Proxy NYALA tapi "
+                + ", ".join(kurang)
+                + ". Lengkapi proxy di Setting dulu, panel tidak "
+                  "login direct IP VPS.")
     out = ig.login_account(
         username, password, totp, a,
         proxy=eng.proxy_url(store.settings, username,
@@ -1761,6 +1770,11 @@ def _tambah_sessionid_inner(engine, body, _guarded=False):
         a = eng.normalize_account({"nama": username})
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
                     "jeda_sampai": 0, "macet_count": 0}
+    kurang = eng.proxy_blocked(store.settings)
+    if kurang:
+        return ("Perbaiki sesi ditahan (fail-closed): Proxy "
+                "NYALA tapi " + ", ".join(kurang)
+                + ". Lengkapi proxy di Setting dulu.")
     out = ig.login_sessionid_account(
         username, raw, a,
         proxy=eng.proxy_url(store.settings, username,
@@ -1866,6 +1880,11 @@ def _import_sesi_inner(engine, body, _guarded=False):
     # sesi lama utuh. Macet jaringan = simpan, tandai belum
     # terverifikasi (worker yang menilai berikutnya).
     verify_note = ""
+    kurang = eng.proxy_blocked(store.settings)
+    if kurang:
+        return ("Import sesi ditahan (fail-closed): Proxy NYALA "
+                "tapi " + ", ".join(kurang)
+                + ". Lengkapi proxy di Setting dulu.")
     checker = getattr(engine, "verify_session", None) or \
         getattr(ig, "check_account", None)
     if checker is not None and sesi.get("sessionid"):

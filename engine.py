@@ -4,10 +4,10 @@ Mirrors the Android app Engine.java:
 - follow+like task lists merged, highest reward first, rows whose
   action is neither follow nor like (Custom Comment) dropped
 - /start SLOTS_TAKEN and TASK_IN_PROGRESS = skip to next task
-- rolling caps (default 10/hour, 240/day), 6-minute delay + jitter
+- rolling caps + attempt budget (semua percobaan tulis IG dihitung)
 - macet retry after 60s, STOP exceptions freeze the account + notify
-- 429/connection errors: auto-rotate proxy IP + retry same task
-  (max 3 rotations/task; FeedbackRequired freezes the account in
+- 429: istirahat panjang TANPA rotasi IP/retry follow; error
+  koneksi proxy murni boleh rotasi terbatas. FeedbackRequired freezes
   the separate Feedback tab with cooldown + auto-recheck)
 - balance/A/R refresh hourly, /cek forces it
 - auto-WD pr.social: balance > $0.10 -> withdraw USDT BEP20 to the
@@ -20,6 +20,7 @@ import contextlib
 import copy
 import datetime
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -39,7 +40,7 @@ UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
 
 DEFAULT_SETTINGS = {
-    "paralel": 10,
+    "paralel": 3,
     "max_jam": 10,
     "max_hari": 240,
     "jeda_menit": 6,
@@ -64,6 +65,9 @@ DEFAULT_SETTINGS = {
     "wd_auto": True,
     "wd_wallet": "",
     "wd_auto_v2": False,
+    "circuit_until": 0,   # fleet circuit breaker (epoch)
+    "canary_nama": "",    # satu canary global saat circuit (v8)
+    "canary_until": 0,    # observasi canary 24 jam (epoch)
 }
 
 
@@ -146,6 +150,52 @@ def proxy_url(settings, nama=None, salt=0):
             f":{quote(pw, safe='')}@{host}:{port}")
 
 
+def proxy_blocked(settings):
+    """Fail-closed: proxy dimaksudkan NYALA tapi konfigurasi/
+    password belum lengkap -> TIDAK BOLEH jalan direct IP VPS.
+    Return daftar yang kurang ([] = boleh jalan). Proxy yang
+    sengaja dimatikan user (proxy_on False) bukan blocked."""
+    if not settings.get("proxy_on"):
+        return []
+    return [x for x in proxy_missing(settings)
+            if "centang" not in x]
+
+
+PROXY_IP_CACHE_TTL = 50 * 60  # sticky sessttl 60 mnt; cache < itu
+
+
+def valid_ip(v):
+    """IP keluar yang aman ditampilkan (v4/v6 saja, bukan teks bebas)."""
+    try:
+        return str(ipaddress.ip_address(str(v or "").strip()))
+    except ValueError:
+        return ""
+
+
+def proxy_ip_cache(a, now=None):
+    """IP keluar cache akun; kosong bila salt berubah (GANTI IP/
+    rotasi) atau cache kedaluwarsa. Tidak pernah request jaringan."""
+    ip = valid_ip(a.get("proxy_ip"))
+    if not ip:
+        return ""
+    if _salt(a.get("proxy_ip_salt")) != _salt(a.get("proxy_salt")):
+        return ""
+    now = time.time() if now is None else now
+    if now - _num(a.get("proxy_ip_time")) > PROXY_IP_CACHE_TTL:
+        return ""
+    return ip
+
+
+def set_proxy_ip_cache(a, ip, now=None):
+    ip = valid_ip(ip)
+    if not ip:
+        return ""
+    a["proxy_ip"] = ip
+    a["proxy_ip_time"] = time.time() if now is None else now
+    a["proxy_ip_salt"] = _salt(a.get("proxy_salt"))
+    return ip
+
+
 def proxy_public(settings):
     """Proxy settings safe to show in dashboard/status: no password,
     only whether one is saved."""
@@ -158,15 +208,25 @@ def proxy_public(settings):
     }
 
 
-MAX_ROTASI_IP = 3   # auto IP rotations per task before macet
-MAX_ROTASI_IP_HARI = 10  # auto rotations per account per day
+MAX_ROTASI_IP = 1   # rotasi hanya error koneksi proxy murni
+MAX_ROTASI_IP_HARI = 1   # maks 1 rotasi otomatis/akun/hari (v7)
 PENDING_MAX_ATTEMPT = 5  # macet retries per claimed task, then park
 PENDING_MAX_COOLDOWN = 10
 CLAIMED_TTL = 7200       # claimed/pending expiry (2 jam)
 BLOCKED_TASK_TTL = 86400  # parked task id stays unclaimable 24 jam
 PLEASE_WAIT_BASE = 3600  # PleaseWait cooldown 1 jam, eskalasi cap 6 jam
 PLEASE_WAIT_MAX = 6 * 3600
-RECHECK_ATTEMPT_GUARD = 3600  # one auto-recheck attempt per hour max
+RECHECK_ATTEMPT_GUARD = 3600  # guard recheck feedback/please-wait
+RATE_LIMIT_REST = 6 * 3600     # 429: istirahat 6 jam, tanpa rotasi/retry
+ATTEMPT_MAX_JAM = 3            # budget percobaan tulis IG /akun/jam
+ATTEMPT_MAX_HARI = 30          # budget percobaan tulis IG /akun/hari
+ATTEMPT_GLOBAL_JAM = 9         # budget percobaan tulis IG fleet/jam
+PARALEL_MAX = 3                # cap keras worker serentak (v7)
+STAGGER_MIN, STAGGER_MAX = 120, 300  # jeda awal worker 2-5 menit
+CIRCUIT_THRESHOLD = 3          # >=3 suspend/feedback/429 per jam...
+CIRCUIT_WINDOW = 3600
+CIRCUIT_REST = 6 * 3600        # ...fleet istirahat 6 jam
+CANARY_OBSERVASI = 24 * 3600   # 1 canary global, observasi 24 jam
 IMPORT_MAX_BYTES = 5 * 1024 * 1024
 IMPORT_MAX_ACCOUNTS = 500
 
@@ -175,8 +235,7 @@ IMPORT_MAX_ACCOUNTS = 500
 # same task from a fresh sticky IP. FeedbackRequired / suspended /
 # challenge are account-level: never rotate, STOP and rest.
 _ROTASI_IP = re.compile(
-    r"ClientThrottledError|RateLimitError|Too Many Requests|\b429\b"
-    r"|ClientConnectionError|ConnectionError|SSLError|SSL Error"
+    r"ClientConnectionError|ConnectionError|SSLError|SSL Error"
     r"|transport failed|ConnectTimeout|ReadTimeout|timed out"
     r"|ProxyError|proxy (?:error|connection|connect|tunnel|auth)"
     r"|407 Proxy|tunnel connection failed|SOCKS\w*Error"
@@ -191,7 +250,7 @@ _JANGAN_ROTASI = re.compile(
 
 
 _RATE_LIMIT = re.compile(
-    r"ClientThrottledError|RateLimitError|Too Many Requests|\\b429\\b",
+    r"ClientThrottledError|RateLimitError|Too Many Requests|\b429\b",
     re.IGNORECASE)
 
 
@@ -204,6 +263,11 @@ def perlu_ganti_ip(info):
     Callers must only pass errors from the IG/proxy leg; pr.social
     errors never rotate (also denied by name here as a backstop)."""
     teks = str(info or "")
+    # 429 TIDAK PERNAH rotasi/retry (doc instagrapi: stop burst,
+    # backoff, kurangi concurrency; rotasi identitas di tengah
+    # throttling memperberat pola). Hanya koneksi proxy murni.
+    if is_rate_limit(teks):
+        return False
     return bool(_ROTASI_IP.search(teks)
                 and not _JANGAN_ROTASI.search(teks))
 
@@ -222,17 +286,17 @@ def is_login_required(info):
     return bool(_LOGIN_REQUIRED.search(str(info or "")))
 
 
-# Checkpoint/suspended accounts (Egi, 24 Des): rest a full hour,
-# then ONE automatic recheck attempt; still checkpoint = rest
-# another hour. Never hammer (AccountSuspended used to fall into
-# macet and retry every 60s).
-CHECKPOINT_RECHECK = 3600
-CEK_SESI_INTERVAL = 1800  # health check 30 mnt; aksi IG sendiri
+# Checkpoint/suspended: istirahat 48 jam TANPA auto-recheck
+# write berkala (recheck tiap 1 jam = write ke akun kena
+# challenge, memperberat). Sesudah 48 jam: manual COBA LAGI /
+# perbaiki di Ig Hub oleh Egi, bukan otomatis.
+CHECKPOINT_RECHECK = 48 * 3600
+CEK_SESI_INTERVAL = 7200  # health check 2 jam; aksi IG sendiri
 # yang jadi sinyal utama di antara cek (laporan 25 Des #15)
 _CHECKPOINT = re.compile(
     r"AccountSuspended|ChallengeRequired|challenge_required"
     r"|checkpoint|account_disabled|disabled_account"
-    r"|suspended_account|user_suspended"
+    r"|suspended_account|user_suspended|IG_ACCOUNT_GONE"
     r"|account.{0,30}suspend|suspend.{0,30}account"
     r"|account.{0,30}disabled|disabled.{0,30}account"
     r"|akun.{0,30}(ditangguhkan|dinonaktifkan|suspend)"
@@ -775,7 +839,7 @@ _NUM_FIELDS = ("balance", "balance_time", "approved", "review",
                "wd_last_time", "wd_last_amount", "wd_error_time",
                "checkpoint_since", "checkpoint_recheck_at",
                "feedback_since", "feedback_until", "feedback_count",
-               "please_wait_until", "please_wait_count",
+               "please_wait_until", "please_wait_count", "rate_limit_since",
                "recheck_attempt_at", "proxy_rotasi_count")
 
 
@@ -1047,6 +1111,26 @@ class AccountList(list):
         super().extend(items)
 
 
+def migrate_checkpoint_lama(a):
+    """Migrasi v8 (blocker Yus) untuk state lama/import:
+    Suspend v5 recheck-nya since+1 jam dan bisa sudah lewat
+    saat upgrade -> perpanjang ke since+48 jam. Sesudah itu
+    pun MANUAL-ONLY: semua jalur otomatis menolak
+    checkpoint_recheck_at terisi berapa pun due-nya, sampai
+    COBA LAGI manual. Return True bila diubah."""
+    if not a.get("checkpoint_recheck_at"):
+        return False
+    if not a.get("checkpoint_since"):
+        # v5: recheck = since + 1 jam, pulihkan since-nya.
+        a["checkpoint_since"] = max(
+            0, a["checkpoint_recheck_at"] - 3600)
+    baru = max(a["checkpoint_recheck_at"],
+               a["checkpoint_since"] + CHECKPOINT_RECHECK)
+    berubah = baru != a["checkpoint_recheck_at"]
+    a["checkpoint_recheck_at"] = baru
+    return berubah
+
+
 class Store:
     def __init__(self, path):
         self.path = path
@@ -1169,6 +1253,7 @@ class Store:
                 a["please_wait_until"] = 0
                 a["please_wait_count"] = 0
                 a["please_wait_info"] = ""
+        migrate_checkpoint_lama(a)
         return a
 
     def _load_state(self, path):
@@ -1334,6 +1419,7 @@ class Store:
                 raise ValueError(f"username dobel di file: {nama}")
             terlihat.add(nama.lower())
             a = normalize_account(row)
+            migrate_checkpoint_lama(a)
             a["nama"] = nama
             a["_rt"] = {"status": self._initial_status(a),
                         "target": "-", "info": "",
@@ -1447,6 +1533,14 @@ def normalize_account(row):
                     if isinstance(t, (int, float))
                     and not isinstance(t, bool)]
         if isinstance(row.get("history"), list) else [],
+        # Semua percobaan tulis IG (sukses+gagal), persisten:
+        # budget attempt tidak reset karena restart/import.
+        "attempt_history": [t / 1000 if t > 10_000_000_000 else t
+                    for t in (row.get("attempt_history") or [])
+                    if isinstance(t, (int, float))
+                    and not isinstance(t, bool)]
+        if isinstance(row.get("attempt_history"), list) else [],
+        "rate_limit_since": _num(row.get("rate_limit_since")),
         "balance": _num(row.get("balance"), -1)
         if row.get("balance") is not None else -1,
         "balance_time": _num(row.get("balance_time")),
@@ -1461,6 +1555,11 @@ def normalize_account(row):
         # which keeps the legacy sticky IP. Export/import keep it.
         "proxy_salt": _salt(row.get("proxy_salt")
                              or row.get("proxySalt")),
+        # Cache IP keluar proxy buat card (v9): IP saja, tanpa
+        # kredensial. Salt tidak cocok/kedaluwarsa -> tidak tampil.
+        "proxy_ip": valid_ip(row.get("proxy_ip")),
+        "proxy_ip_time": _num(row.get("proxy_ip_time")),
+        "proxy_ip_salt": _salt(row.get("proxy_ip_salt")),
         # Last WD submit (double-submit/cooldown guard). Persisted
         # + exported; holds no wallet address.
         "wd_last_time": _num(row.get("wd_last_time")),
@@ -1576,8 +1675,12 @@ class Engine:
         self.submit_global = 0.0  # monotonic last submit, all akun
         self.generation = 0      # bumped on global stop / fresh start
         self.lock = threading.RLock()
-        self.sem = threading.Semaphore(store.settings["paralel"])
+        self.sem = threading.Semaphore(min(PARALEL_MAX, max(1, int(_num(store.settings.get("paralel"),1)) or 1)))
         self.rnd = random.Random()
+        # v8: circuit dievaluasi dari insiden yang SUDAH terjadi
+        # di state lama (17 Suspend + 9 Feedback, circuit_until
+        # masih 0) sebelum worker mana pun submit.
+        self._evaluasi_circuit()
         # Periodic auto-WD sweep (in addition to balance refresh /
         # CEK triggers). No-op while wd_auto is off.
         threading.Thread(target=self._wd_loop, daemon=True).start()
@@ -1599,14 +1702,123 @@ class Engine:
             a["please_wait_until"] = 0
             a["please_wait_count"] = 0
 
+    def _proxy_guard(self):
+        """Pesan blokir fail-closed, atau "" bila boleh jalan."""
+        kurang = proxy_blocked(self.store.settings)
+        if not kurang:
+            return ""
+        return ("Proxy NYALA tapi belum lengkap ("
+                + ", ".join(kurang)
+                + "). Panel TIDAK jalan direct IP VPS "
+                  "(fail-closed). Lengkapi di Setting dulu.")
+
+    def _circuit_until(self):
+        return _num(self.store.settings.get("circuit_until"))
+
+    def _evaluasi_circuit(self, now=None):
+        """Circuit breaker fleet dari cluster insiden: >=3 akun
+        kena suspend/feedback/429 dalam jendela 1 jam -> fleet
+        istirahat sampai insiden terakhir cluster + 6 jam.
+        Dievaluasi saat load (Engine init) dan tiap start, jadi
+        insiden lama di state v5/v7 (circuit_until masih 0)
+        langsung mengunci fleet sebelum worker submit. Return
+        circuit_until sesudah evaluasi."""
+        now = time.time() if now is None else now
+        waktu = sorted(
+            t for t in (
+                max(_num(x.get("checkpoint_since")),
+                    _num(x.get("feedback_since")),
+                    _num(x.get("rate_limit_since")))
+                for x in self.store.accounts)
+            if t > 0)
+        ujung, jumlah = 0, 0
+        for i, t in enumerate(waktu):
+            cluster = [u for u in waktu[i:]
+                       if u - t <= CIRCUIT_WINDOW]
+            if len(cluster) >= CIRCUIT_THRESHOLD and \
+                    cluster[-1] >= ujung:
+                ujung, jumlah = cluster[-1], len(cluster)
+        if ujung:
+            sampai = ujung + CIRCUIT_REST
+            if sampai > now and sampai > self._circuit_until():
+                self.store.settings["circuit_until"] = sampai
+                try:
+                    self.store.save()
+                except Exception:
+                    pass
+                self.notify(
+                    f"CIRCUIT BREAKER: {jumlah} akun kena "
+                    "suspend/feedback/429 dalam 1 jam, fleet "
+                    "istirahat 6 jam. Jangan COBA LAGI massal.")
+        return self._circuit_until()
+
+    def _catat_sinyal_buruk(self):
+        self._evaluasi_circuit()
+
+    def _canary_aktif(self, now=None):
+        """(nama, until) canary global yang masih observasi,
+        atau ("", 0). Satu saja: COBA LAGI akun lain ditolak
+        sampai observasi 24 jam selesai."""
+        now = time.time() if now is None else now
+        nama = self.store.settings.get("canary_nama")
+        sampai = _num(self.store.settings.get("canary_until"))
+        if isinstance(nama, str) and nama and sampai > now:
+            return nama, sampai
+        return "", 0
+
+    def _tandai_rate_limit(self, a, info):
+        """429: istirahat 6 jam. TANPA rotasi IP, TANPA retry
+        follow yang sama."""
+        now = time.time()
+        self._clear_park(a, keep="please")
+        a["please_wait_count"] = int(
+            a.get("please_wait_count") or 0) + 1
+        a["please_wait_info"] = str(info or "")[:300]
+        a["please_wait_until"] = now + RATE_LIMIT_REST
+        a["rate_limit_since"] = now
+        a["_rt"].update(
+            status="COOLDOWN", target="-",
+            info=(str(info or "")[:200]
+                  + " | 429 rate-limit: istirahat 6 jam, "
+                    "tanpa rotasi IP/retry"),
+            jeda_sampai=a["please_wait_until"])
+        self.store.save()
+        self.notify(
+            f"[{a['nama']}] 429 rate-limit, istirahat 6 jam "
+            f"tanpa rotasi IP/retry: {str(info or '')[:160]}")
+        self._catat_sinyal_buruk()
+
+    def _attempt_wait(self, a):
+        """Budget percobaan tulis: per akun + global fleet.
+        Return detik tunggu (0 = boleh)."""
+        now = time.time()
+        state, wait = cap_wait(a.get("attempt_history") or [],
+                               now, ATTEMPT_MAX_JAM,
+                               ATTEMPT_MAX_HARI)
+        if state == "hari":
+            hist = [t for t in a.get("attempt_history") or []
+                    if now - t < 86400]
+            return max(60, int(min(hist) + 86400 - now)) if hist else 60
+        if state == "jam":
+            return wait
+        semua = [t for x in self.store.accounts
+                 for t in (x.get("attempt_history") or [])
+                 if now - t < 3600]
+        if len(semua) >= ATTEMPT_GLOBAL_JAM:
+            return max(60, int(min(semua) + 3600 - now))
+        return 0
+
+    def _catat_attempt(self, a):
+        now = time.time()
+        a["attempt_history"] = [
+            t for t in (a.get("attempt_history") or [])
+            if now - t < 86400] + [now]
+        self.store.save()
+
     def _tandai_checkpoint(self, a, info):
         """Park a checkpoint/suspended account for 1 hour."""
         if is_rate_limit(info) and not is_checkpoint(info):
-            # 429: macet/cooldown + rotasi IP, bukan Suspend.
-            a["_rt"].update(status="macet", target="-",
-                            info=str(info or "")[:200],
-                            jeda_sampai=time.time() + 60)
-            self.store.save()
+            self._tandai_rate_limit(a, info)
             return False
         self._clear_park(a, keep="checkpoint")
         a["checkpoint_info"] = str(info or "")[:300]
@@ -1615,15 +1827,16 @@ class Engine:
         a["_rt"].update(
             status="SUSPEND", target="-",
             info=(str(info or "")[:200]
-                  + " | checkpoint: istirahat 1 jam, "
-                    "recheck otomatis"),
+                  + " | checkpoint: istirahat 48 jam, "
+                    "tanpa auto-recheck, perbaiki manual"),
             jeda_sampai=a["checkpoint_recheck_at"])
         self.store.save()
         self.notify(
             f"[{a['nama']}] suspend/checkpoint, pindah tab Suspend, "
-            f"istirahat 1 jam, "
-            f"recheck otomatis sesudahnya: "
+            f"istirahat 48 jam tanpa auto-recheck, "
+            f"perbaiki manual sesudahnya: "
             f"{str(info or '')[:160]}")
+        self._catat_sinyal_buruk()
 
     def _tandai_feedback(self, a, info, action="", message="",
                          now=None):
@@ -1656,6 +1869,7 @@ class Engine:
             f"{' (' + a['feedback_action'] + ')' if a['feedback_action'] else ''}"
             f", pindah tab Feedback, istirahat {label}, "
             f"recheck otomatis sesudahnya: {pesan[:160]}")
+        self._catat_sinyal_buruk()
 
     def _bersihkan_feedback(self, a):
         a["feedback_info"] = ""
@@ -1719,8 +1933,8 @@ class Engine:
         The parked record stays until the offending action itself
         succeeds; a macet attempt keeps it parked for the guard."""
         now = time.time() if now is None else now
-        if not self.running:
-            return []
+        if not self.running or self._canary_aktif(now)[0]:
+            return []   # observasi canary: tidak ada akun lain
         for a in list(self.store.accounts):
             if not self._recheck_eligible(
                     a, a.get("feedback_until") or 0, now):
@@ -1736,29 +1950,14 @@ class Engine:
         return []
 
     def _recheck_checkpoint_once(self, now=None):
-        """Start at most one due checkpoint account (stagger, no
-        burst). Returns list of names started. The checkpoint
-        record is NOT cleared here or by start_account: only a
-        successful IG write action clears it."""
-        now = time.time() if now is None else now
-        if not self.running:
-            return []
-        for a in list(self.store.accounts):
-            if not self._recheck_eligible(
-                    a, a.get("checkpoint_recheck_at") or 0, now):
-                continue
-            a["recheck_attempt_at"] = now
-            self.store.save()
-            self.notify(
-                f"[{a['nama']}] recheck suspend otomatis "
-                f"(1x percobaan)")
-            self.start_account(a["nama"], _recheck=True)
-            return [a["nama"]]
+        """v7: suspend TIDAK direcheck write otomatis berkala.
+        Akun tetap di tab Suspend sampai Egi COBA LAGI manual /
+        perbaiki di Ig Hub. Selalu return []."""
         return []
 
     def _recheck_please_wait_once(self, now=None):
         now = time.time() if now is None else now
-        if not self.running:
+        if not self.running or self._canary_aktif(now)[0]:
             return []
         for a in list(self.store.accounts):
             if not self._recheck_eligible(
@@ -1778,8 +1977,7 @@ class Engine:
         return any(
             a.get("enabled", True)
             and account_state(a) == "LENGKAP"
-            and (a.get("checkpoint_recheck_at")
-                 or a.get("feedback_until")
+            and (a.get("feedback_until")
                  or a.get("please_wait_until"))
             for a in self.store.accounts)
 
@@ -1807,6 +2005,32 @@ class Engine:
         the next task/account start. pr.social stays direct."""
         return proxy_url(self.store.settings, a["nama"],
                          a.get("proxy_salt", 0))
+
+    def refresh_proxy_ip(self, a, force=False):
+        """Cek IP keluar proxy akun ini (api.ipify lewat proxy
+        sticky akun, BUKAN request IG) lalu cache 50 menit.
+        Hanya dipanggil saat worker akun benar-benar jalan
+        (paralel maks 3), tidak pernah massal dari dashboard.
+        Gagal -> cache lama dibiarkan kedaluwarsa sendiri."""
+        if not force:
+            ip = proxy_ip_cache(a)
+            if ip:
+                return ip
+        url = self.proxy_url_for(a)
+        if not url:
+            return ""
+        try:
+            r = requests.get("https://api.ipify.org",
+                             proxies={"http": url, "https": url},
+                             timeout=15)
+            if r.status_code != 200:
+                return ""
+            ip = set_proxy_ip_cache(a, r.text)
+            if ip:
+                self.store.save()
+            return ip
+        except Exception:
+            return ""
 
     # pr.social HTTP (always direct, never via proxy)
     def _headers(self, a, html=False, referer=None):
@@ -2465,7 +2689,7 @@ class Engine:
         clean tasks found; [] when nothing qualifies anywhere --
         caller rests (nunggu) instead of claiming penuh tasks."""
         # Suspend/feedback resting: never even fetch/claim tasks.
-        if (a.get("checkpoint_recheck_at") or 0) > time.time() \
+        if a.get("checkpoint_recheck_at") \
                 or (a.get("feedback_until") or 0) > time.time() \
                 or (a.get("please_wait_until") or 0) > time.time() \
                 or a["nama"] in self.deleting:
@@ -2558,7 +2782,7 @@ class Engine:
             return "berhenti", False
         # Parked while a task was pending: do NOT claim (/start)
         # or follow. Berhenti total sampai recheck/manual.
-        if (a.get("checkpoint_recheck_at") or 0) > time.time():
+        if a.get("checkpoint_recheck_at"):
             a["_rt"]["info"] = (a.get("checkpoint_info")
                                 or "AccountSuspended")
             return "suspend", False
@@ -2570,6 +2794,19 @@ class Engine:
             a["_rt"]["info"] = (a.get("please_wait_info")
                                 or "PleaseWaitFewMinutes")
             return "please_wait", False
+        guard = self._proxy_guard()
+        if guard:
+            a["_rt"]["info"] = guard
+            return "stop", False
+        canary, _ = self._canary_aktif()
+        if (self._circuit_until() > time.time() or
+                (canary and canary != a["nama"])) and \
+                not a.pop("_canary", False):
+            a["_rt"]["info"] = "circuit breaker fleet istirahat"
+            return "circuit", False
+        if self._attempt_wait(a):
+            a["_rt"]["info"] = "budget attempt IG habis, istirahat"
+            return "attempt_cap", False
         with self.lock:
             pemilik = self.task_inflight.get(tid)
             if pemilik and pemilik != a["nama"]:
@@ -2592,7 +2829,7 @@ class Engine:
             # Stop/park check tepat sebelum claim /start.
             if gen is not None and self._berhenti(a, gen):
                 return "berhenti", False
-            if (a.get("checkpoint_recheck_at") or 0) > time.time() \
+            if a.get("checkpoint_recheck_at") \
                     or (a.get("feedback_until") or 0) > time.time() \
                     or (a.get("please_wait_until") or 0) \
                     > time.time():
@@ -2638,6 +2875,8 @@ class Engine:
                 else:
                     a["_rt"]["info"] = "start: " + (
                         kode or json.dumps(r)[:200])
+                    if "IG_ACCOUNT_GONE" in a["_rt"]["info"]:
+                        return "suspend", False
                     return "macet", False
             a["_rt"]["cooldown_count"] = 0
             with self.store.lock:
@@ -2652,12 +2891,13 @@ class Engine:
             # Stop/park check tepat sebelum aksi tulis IG.
             if gen is not None and self._berhenti(a, gen):
                 return "berhenti", False
-            if (a.get("checkpoint_recheck_at") or 0) > time.time() \
+            if a.get("checkpoint_recheck_at") \
                     or (a.get("feedback_until") or 0) > time.time() \
                     or (a.get("please_wait_until") or 0) \
                     > time.time():
                 return "suspend", False
             fase = "ig"
+            self._catat_attempt(a)   # budget: gagal pun dihitung
             with self._exec_lock(a["nama"]):
                 fr = ig.do_action(tugas["action"], target, a,
                                   proxy=self.proxy_url_for(a))
@@ -2685,6 +2925,11 @@ class Engine:
                     return "sesi_mati", False
                 if is_please_wait(gabungan):
                     return "please_wait", False
+                if is_rate_limit(gabungan) and \
+                        not is_checkpoint(gabungan):
+                    return "rate_limit", False
+                if "IG_ACCOUNT_GONE" in gabungan:
+                    return "suspend", False
                 if perlu_ganti_ip(fr.get("info")) and \
                         not is_checkpoint(gabungan):
                     return "ganti_ip", False
@@ -2721,6 +2966,10 @@ class Engine:
             # Rotasi IP hanya error terbukti dari IG/proxy; error
             # pr.social (/start, api-check, profile) tidak pernah.
             if not executed and fase == "ig" and \
+                    is_rate_limit(a["_rt"]["info"]) and \
+                    not is_checkpoint(a["_rt"]["info"]):
+                return "rate_limit", False
+            if not executed and fase == "ig" and \
                     perlu_ganti_ip(a["_rt"]["info"]):
                 return "ganti_ip", False
             if not executed and is_login_required(a["_rt"]["info"]):
@@ -2754,6 +3003,7 @@ class Engine:
             a.get("proxy_rotasi_count") or 0) + 1
         if self.proxy_url_for(a):
             a["proxy_salt"] = _salt(a.get("proxy_salt")) + 1
+            a["proxy_ip"] = ""  # IP lama tidak berlaku lagi (v9)
             self.store.save()
             pesan = (f"[{a['nama']}] {sebab}, ganti IP otomatis "
                      f"(generasi {a['proxy_salt']}), retry "
@@ -2812,13 +3062,13 @@ class Engine:
                       jeda_sampai=fb_due)
             return
         due = a.get("checkpoint_recheck_at") or 0
-        if due > time.time():
+        if due:   # manual-only, due lewat pun tidak auto-jalan
             # Still resting from checkpoint (e.g. after update):
-            # do not attempt until the hourly recheck fires.
+            # suspend: tidak ada auto-recheck write.
             rt.update(status="SUSPEND", target="-",
                       info=(a.get("checkpoint_info", "")
-                            + " | suspend: istirahat 1 jam, "
-                              "recheck otomatis"),
+                            + " | suspend: istirahat 48 jam, "
+                              "tanpa auto-recheck"),
                       jeda_sampai=due)
             return
         pw_due = a.get("please_wait_until") or 0
@@ -2829,14 +3079,30 @@ class Engine:
                               "recheck otomatis"),
                       jeda_sampai=pw_due)
             return
+        guard = self._proxy_guard()
+        if guard:
+            rt.update(status="STOP", target="-", info=guard,
+                      jeda_sampai=0)
+            self.notify(f"[{a['nama']}] {guard}")
+            return
+        canary, canary_until = self._canary_aktif()
+        if (self._circuit_until() > time.time() or
+                (canary and canary != a["nama"])) and \
+                not a.get("_canary"):
+            rt.update(status="COOLDOWN", target="-",
+                      info="circuit breaker fleet istirahat",
+                      jeda_sampai=max(self._circuit_until(),
+                                      canary_until))
+            return
         if True:
-            jeda = 5 + self.rnd.randint(0, 15)
+            jeda = self.rnd.randint(STAGGER_MIN, STAGGER_MAX)
             rt.update(status="jeda", jeda_sampai=time.time() + jeda)
             if not self._sleep(jeda, a, gen):
                 rt.update(status=self._status_berhenti(a, gen),
                           jeda_sampai=0)
                 return
             rt.update(status="login", jeda_sampai=0)
+            self.refresh_proxy_ip(a)  # cache IP card (v9)
             sesi = {}
             for percobaan in range(MAX_ROTASI_IP + 1):
                 sesi = ig.check_account(a, proxy=self.proxy_url_for(a))
@@ -2873,6 +3139,10 @@ class Engine:
                     is_checkpoint(gabungan):
                 self._tandai_checkpoint(
                     a, sesi.get("info") or "AccountSuspended")
+                return
+            if is_rate_limit(gabungan) and \
+                    not is_checkpoint(gabungan):
+                self._tandai_rate_limit(a, sesi.get("info", ""))
                 return
             if sesi.get("status") == "macet":
                 # Parked record (if any) stays: a macet recheck is
@@ -2943,8 +3213,13 @@ class Engine:
                             a, sesi2.get("info")
                             or "AccountSuspended")
                         return
+                    if is_rate_limit(gab2) and \
+                            not is_checkpoint(gab2):
+                        self._tandai_rate_limit(
+                            a, sesi2.get("info", ""))
+                        return
                     if sesi2.get("status") != "aktif":
-                        # Network/429: jangan claim dulu.
+                        # Network: jangan claim dulu.
                         rt.update(status="macet",
                                   info=sesi2.get("info", ""),
                                   jeda_sampai=time.time() + 60)
@@ -2960,6 +3235,28 @@ class Engine:
                     rt.update(status="cap jam",
                               jeda_sampai=time.time() + wait)
                     if not self._sleep(min(30, wait), a, gen):
+                        break
+                    continue
+                canary, canary_until = self._canary_aktif()
+                if (self._circuit_until() > time.time() or
+                        (canary and canary != a["nama"])) and \
+                        not a.get("_canary"):
+                    rt.update(status="COOLDOWN", target="-",
+                              info="circuit breaker fleet "
+                                   "istirahat",
+                              jeda_sampai=max(
+                                  self._circuit_until(),
+                                  canary_until))
+                    return
+                tunggu_attempt = self._attempt_wait(a)
+                if tunggu_attempt:
+                    rt.update(status="cap jam",
+                              info="budget attempt IG habis "
+                                   "(3/jam, 30/hari, fleet 9/jam)",
+                              jeda_sampai=time.time()
+                              + tunggu_attempt)
+                    if not self._sleep(min(30, tunggu_attempt),
+                                       a, gen):
                         break
                     continue
                 # Hard minimum gap since the last executed task,
@@ -3132,6 +3429,25 @@ class Engine:
                                       jeda_sampai=pending_next)
                         progres = True   # no extra nunggu sleep
                         self._sleep(tunggu, a, gen)
+                        break
+                    if hasil == "rate_limit" and not executed:
+                        if row.get("id") in a.get("claimed", []):
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown)
+                        self._tandai_rate_limit(a, rt["info"])
+                        return
+                    if hasil in ("circuit", "attempt_cap") \
+                            and not executed:
+                        pending = tugas
+                        pending_next = time.time() + 300
+                        self._set_pending(
+                            a, tugas, target, pending_attempt,
+                            pending_cooldown, pending_next)
+                        rt.update(status="COOLDOWN", target="-",
+                                  jeda_sampai=pending_next)
+                        progres = True
+                        self._sleep(300, a, gen)
                         break
                     if hasil == "ganti_ip" and (
                             a.get("checkpoint_recheck_at")
@@ -3393,9 +3709,10 @@ class Engine:
         """Fresh semaphore only when no worker is alive; swapping
         it under live workers would let the parallel cap leak."""
         if not any(t.is_alive() for t in self.threads.values()):
-            self.sem = threading.Semaphore(
+            self.sem = threading.Semaphore(min(
+                PARALEL_MAX,
                 max(1, int(_num(self.store.settings.get("paralel"),
-                                1)) or 1))
+                                1)) or 1)))
 
     def _canonical(self, nama):
         """Stored account name for any capitalisation, else the
@@ -3563,6 +3880,10 @@ class Engine:
                     self._forget_account(nama, tokens.get(nama))
         except TimeoutError as e:
             return f"GAGAL hapus {nama}: {e}"
+        if self.store.settings.get("canary_nama") == nama:
+            self.store.settings["canary_nama"] = ""
+            self.store.settings["canary_until"] = 0
+            self.store.save()
         return f"Akun {nama} dihapus."
 
     def _submit(self, a):
@@ -3590,6 +3911,19 @@ class Engine:
         """Global JALANKAN: only enabled LENGKAP accounts.
         Disabled (dimatikan manual) accounts stay off."""
         with self.lock:
+            guard = self._proxy_guard()
+            if guard:
+                return guard
+            self._evaluasi_circuit()
+            canary, _ = self._canary_aktif()
+            if canary:
+                return (f"Observasi canary {canary} masih jalan "
+                        "(24 jam): fleet ditahan, akun lain "
+                        "tidak boleh jalan dulu.")
+            if self._circuit_until() > time.time():
+                return ("Circuit breaker aktif: fleet istirahat "
+                        "sampai cooldown selesai. COBA LAGI "
+                        "manual 1 akun saja kalau mau canary.")
             if not self.running:
                 self.generation += 1     # invalidate lingering workers
                 self._sem_baru()
@@ -3599,8 +3933,7 @@ class Engine:
                     and a["nama"] not in self.deleting
                     and not (a.get("feedback_until") or 0)
                     > time.time()
-                    and not (a.get("checkpoint_recheck_at") or 0)
-                    > time.time()
+                    and not a.get("checkpoint_recheck_at")
                     and not (a.get("please_wait_until") or 0)
                     > time.time()
                     and self.aktif.get(a["nama"]) != self.generation]
@@ -3610,8 +3943,7 @@ class Engine:
                        > time.time()]
             susp_rest = [a for a in self.store.accounts
                          if a.get("enabled", True)
-                         and (a.get("checkpoint_recheck_at") or 0)
-                         > time.time()]
+                         and a.get("checkpoint_recheck_at")]
             mati = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
                     and not a.get("enabled", True)]
@@ -3653,7 +3985,7 @@ class Engine:
                         "cooldown.")
             if susp_rest:
                 msg += (f". {len(susp_rest)} akun di tab Suspend "
-                        "istirahat, recheck otomatis tiap 1 jam.")
+                        "istirahat 48 jam tanpa auto-recheck.")
             return msg
 
     def start_account(self, nama, _recheck=False):
@@ -3671,6 +4003,23 @@ class Engine:
                         "Login/import sesi + pasang cookie dulu.")
             if a["nama"] in self.deleting:
                 return f"{a['nama']} lagi dihapus/diganti."
+            guard = self._proxy_guard()
+            if guard:
+                return guard
+            self._evaluasi_circuit()
+            canary, _ = self._canary_aktif()
+            if canary and canary != a["nama"]:
+                return (f"Observasi canary {canary} masih jalan "
+                        "(24 jam): COBA LAGI akun lain ditolak "
+                        "sampai observasi selesai.")
+            if self._circuit_until() > time.time() and not _recheck:
+                # Manual 1 akun = canary TUNGGAL global (v8):
+                # persisten 24 jam, bukan bypass per klik.
+                a["_canary"] = True
+                if canary != a["nama"]:
+                    self.store.settings["canary_nama"] = a["nama"]
+                    self.store.settings["canary_until"] = \
+                        time.time() + CANARY_OBSERVASI
             a["enabled"] = True
             if not _recheck:
                 # Manual COBA LAGI overrides the freeze (Egi's
@@ -3714,6 +4063,18 @@ class Engine:
         STOP/ERROR/SELESAI). Running, jeda, cooldown, cap,
         Feedback cooling and Suspend cooling untouched."""
         with self.lock:
+            guard = self._proxy_guard()
+            if guard:
+                return guard
+            self._evaluasi_circuit()
+            canary, _ = self._canary_aktif()
+            if canary:
+                return (f"Observasi canary {canary} masih jalan "
+                        "(24 jam): Jalankan Ulang ditahan.")
+            if self._circuit_until() > time.time():
+                return ("Circuit breaker aktif, Jalankan Ulang "
+                        "massal ditahan. COBA LAGI manual 1 akun "
+                        "saja kalau mau canary.")
             now = time.time()
             target, dilewati = [], 0
             for a in list(self.store.accounts):
@@ -3722,7 +4083,7 @@ class Engine:
                         or a["nama"] in self.deleting:
                     continue
                 if (a.get("feedback_until") or 0) > now \
-                        or (a.get("checkpoint_recheck_at") or 0) > now \
+                        or a.get("checkpoint_recheck_at") \
                         or (a.get("please_wait_until") or 0) > now:
                     dilewati += 1
                     continue
@@ -3815,6 +4176,7 @@ class Engine:
                         "diganti. Nyalakan Proxy Instagram di Setting "
                         "dulu, lalu tekan GANTI IP lagi.")
             a["proxy_salt"] = _salt(a.get("proxy_salt")) + 1
+            a["proxy_ip"] = ""  # IP lama tidak berlaku lagi (v9)
             rt = a["_rt"]
             rt.update(info="", macet_count=0)
             if rt.get("status") in ("macet", "ERROR"):

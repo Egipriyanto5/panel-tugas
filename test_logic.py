@@ -361,6 +361,7 @@ with tempfile.TemporaryDirectory() as td:
     e.threads["tes1"] = threading.current_thread()
     cek("submit worker dobel ditolak", e._submit(acc) is False)
     # COOLDOWN dari /start: status cooldown + tunggu, bukan macet
+    acc["attempt_history"] = []   # budget attempt v7: reset uji
     e._post = lambda a, path, body=None: {"ok": False,
                                           "code": "COOLDOWN",
                                           "wait_sec": 420}
@@ -655,8 +656,8 @@ with tempfile.TemporaryDirectory() as td:
 # rotasi IP otomatis: 429/koneksi gagal -> IP baru, retry tugas sama;
 # FeedbackRequired/challenge TIDAK rotasi (STOP/istirahat)
 JAM.reset()
-cek("perlu_ganti_ip: 429 + koneksi ya, feedback/challenge tidak",
-    eng.perlu_ganti_ip("ClientThrottledError: 429 Too Many Requests")
+cek("perlu_ganti_ip: 429 TIDAK rotasi, koneksi proxy ya",
+    not eng.perlu_ganti_ip("ClientThrottledError: 429 Too Many Requests")
     and eng.perlu_ganti_ip(
         "ClientConnectionError: SSLError curl transport failed")
     and not eng.perlu_ganti_ip("FeedbackRequired: feedback_required")
@@ -700,15 +701,17 @@ with tempfile.TemporaryDirectory() as td:
         return {"status": "ok", "info": "follow OK"}
     eng.ig.do_action = action_429
     e._jalan_isi(acc, e.generation)
-    cek("429: ganti IP otomatis 1x, retry tugas sama, Q tercatat",
-        coba[0] == 2 and acc["proxy_salt"] == 1
-        and acc["queue"] == [55]
-        and any("429, ganti IP otomatis (generasi 1), retry 1/3" in k
-                for k in kejadian)
-        and any(300 <= s <= 600 for s in tidur))
+    cek("429: istirahat 6 jam, TANPA rotasi/retry follow",
+        coba[0] == 1 and acc["proxy_salt"] == 0
+        and acc["queue"] == []
+        and acc["_rt"]["status"] == "COOLDOWN"
+        and acc["please_wait_until"] > time.time() + 20000
+        and not any("ganti IP otomatis" in k for k in kejadian))
     # error koneksi terus: rotasi maks 3x lalu macet, tidak loop selamanya
     acc.update(enabled=True, history=[], queue=[], claimed=[],
-               proxy_salt=0)
+               proxy_salt=0, attempt_history=[],
+               please_wait_until=0, please_wait_info="",
+               please_wait_count=0, rate_limit_since=0)
     acc["_rt"].update(macet_count=0, info="")
     kejadian.clear()
     coba[0] = 0
@@ -722,13 +725,13 @@ with tempfile.TemporaryDirectory() as td:
                         "private transport failed (SSLError)"}
     eng.ig.do_action = action_koneksi
     e._jalan_isi(acc, e.generation)
-    cek("koneksi gagal: rotasi maks 3x per tugas lalu macet",
-        acc["proxy_salt"] == 3
-        and sum("ganti IP otomatis" in k for k in kejadian) == 3
+    cek("koneksi gagal: rotasi maks 1x per tugas lalu macet",
+        acc["proxy_salt"] == 1
+        and sum("ganti IP otomatis" in k for k in kejadian) == 1
         and acc["_rt"]["macet_count"] >= 1)
     # FeedbackRequired: STOP, salt tidak naik
     acc.update(enabled=True, history=[], queue=[], claimed=[],
-               proxy_salt=0)
+               proxy_salt=0, attempt_history=[])
     eng.ig.do_action = lambda act, target, a, proxy=None: {
         "status": "stop",
         "info": "FeedbackRequired: feedback_required dibatasi"}
@@ -742,15 +745,15 @@ with tempfile.TemporaryDirectory() as td:
     st.settings["proxy_on"] = False
     acc.update(enabled=True, history=[], queue=[], claimed=[],
                proxy_salt=0, feedback_until=0, feedback_action="",
-               feedback_count=0)
+               feedback_count=0, attempt_history=[])
     kejadian.clear()
     coba[0] = 0
     eng.ig.do_action = action_429
     e._jalan_isi(acc, e.generation)
-    cek("proxy mati: 429 retry tanpa ganti IP, salt tetap",
-        acc["proxy_salt"] == 0 and acc["queue"] == [55]
-        and any("proxy mati, retry tanpa ganti IP" in k
-                for k in kejadian))
+    cek("proxy mati: 429 tetap istirahat, tanpa retry/salt",
+        acc["proxy_salt"] == 0 and acc["queue"] == []
+        and coba[0] == 1
+        and acc["_rt"]["status"] == "COOLDOWN")
 
 # auto-WD: wallet dari API cabinet/wallet, balance >$0.10 submit
 JAM.reset()
@@ -1225,10 +1228,11 @@ with tempfile.TemporaryDirectory() as td:
     log = []
     e.notify = log.append
     e._tandai_checkpoint(a1, "AccountSuspended: challenge_required")
-    cek("checkpoint parkir 1 jam status SUSPEND tab Suspend",
+    cek("checkpoint parkir 48 jam status SUSPEND tab Suspend",
         a1["_rt"]["status"] == "SUSPEND"
-        and 3500 < a1["checkpoint_recheck_at"] - time.time() <= 3600
-        and any("istirahat 1 jam" in t for t in log))
+        and 47 * 3600 < a1["checkpoint_recheck_at"]
+        - time.time() <= 48 * 3600
+        and any("istirahat 48 jam" in t for t in log))
     e.running = True
     e._submit = lambda a: log.append("submit:" + a["nama"])
     cek("recheck belum waktunya: tidak jalan",
@@ -1237,10 +1241,9 @@ with tempfile.TemporaryDirectory() as td:
     a2["_rt"]["status"] = "STOP"
     a2["checkpoint_recheck_at"] = time.time() - 1
     mulai = e._recheck_checkpoint_once()
-    cek("recheck jatuh tempo: 1 akun saja (stagger)",
-        mulai == ["q1"] and "submit:q1" in log
-        and "submit:q2" not in log
-        and any("recheck suspend otomatis" in t for t in log))
+    cek("suspend jatuh tempo: TIDAK auto-recheck write (v7)",
+        mulai == [] and "submit:q1" not in log
+        and "submit:q2" not in log)
     a2["enabled"] = False
     cek("recheck akun dimatikan: dilewati",
         e._recheck_checkpoint_once() == [])
@@ -1591,10 +1594,10 @@ with tempfile.TemporaryDirectory() as td:
         and e._recheck_feedback_once(now=now) == []
         and e._recheck_feedback_once(now=now + 3600) == ["parkfb"]
         and fb["feedback_until"] == now - 10)
-    cek("recheck suspend: parkir awet + guard 1 jam",
-        e._recheck_checkpoint_once(now=now) == ["parksusp"]
+    cek("recheck suspend: tidak auto write, parkir awet (v7)",
+        e._recheck_checkpoint_once(now=now) == []
         and susp["checkpoint_recheck_at"] == now - 10
-        and e._recheck_checkpoint_once(now=now) == [])
+        and "parksusp" not in mulai)
     # start_account jalur recheck tidak menghapus parkir;
     # jalur manual (COBA LAGI) memang menghapus.
     e2 = mk_engine(st)
@@ -2456,10 +2459,10 @@ cek("429: ig classify macet bukan suspend/stop",
         "429 Client Error: Too Many Requests") == "macet"
     and not ig.is_suspend_error("ClientThrottledError",
         "429 Too Many Requests", {"challenge": {"x": 1}}))
-cek("429: engine bukan checkpoint, rotasi IP ya",
+cek("429: engine bukan checkpoint, TIDAK rotasi IP",
     not eng.is_checkpoint(
         "ClientThrottledError: 429 Too Many Requests")
-    and eng.perlu_ganti_ip(
+    and not eng.perlu_ganti_ip(
         "ClientThrottledError: 429 Too Many Requests"))
 cek("429 + suspend eksplisit: tetap checkpoint",
     eng.is_checkpoint("AccountSuspended 429"))
@@ -2470,6 +2473,242 @@ _row429 = {"nama": "uji429", "sessionid": "x",
            "checkpoint_recheck_at": 9999999999}
 cek("429: parkir Suspend lama dibersihkan saat load",
     eng.normalize_account(_row429)["checkpoint_recheck_at"] == 0)
+
+# --- v7 fix (Yus Jas): fail-closed, circuit, attempt budget ---
+cek("proxy fail-closed: on tapi pass kosong = blocked",
+    eng.proxy_blocked(dict(pset, proxy_pass=""))
+    and eng.proxy_blocked(pset) == []
+    and eng.proxy_blocked(dict(pset, proxy_on=False,
+                               proxy_pass="")) == [])
+cek("IG_ACCOUNT_GONE: checkpoint/freeze, bukan macet",
+    eng.is_checkpoint("start: IG_ACCOUNT_GONE")
+    and not eng.perlu_ganti_ip("start: IG_ACCOUNT_GONE"))
+cek("paralel default + cap keras 3, stagger 2-5 menit",
+    eng.DEFAULT_SETTINGS["paralel"] == 3
+    and eng.PARALEL_MAX == 3
+    and (eng.STAGGER_MIN, eng.STAGGER_MAX) == (120, 300))
+cek("suspend recheck 48 jam", eng.CHECKPOINT_RECHECK == 48 * 3600)
+with tempfile.TemporaryDirectory() as td:
+    JAM.reset()
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    st.settings.update(proxy_on=True, proxy_host="h",
+                       proxy_port=823, proxy_user="u",
+                       proxy_pass="")
+    acc = eng.normalize_account(
+        {"nama": "fc1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 1})
+    acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc); st.save()
+    e = eng.Engine(st, lambda t: None)
+    cek("start ditahan fail-closed, worker tidak jalan direct",
+        "fail-closed" in e.start()
+        and "fail-closed" in e.start_account("fc1")
+        and "fail-closed" in e.restart_idle())
+    st.settings["proxy_pass"] = "dummy"
+    # attempt budget: 3 attempt/jam habis -> tunggu
+    acc["attempt_history"] = [time.time() - 10] * 3
+    cek("attempt budget 3/jam: tunggu, gagal pun dihitung",
+        e._attempt_wait(acc) > 3000)
+    acc["attempt_history"] = [time.time() - 90000] * 5
+    cek("attempt budget: attempt lama >24 jam tidak dihitung",
+        e._attempt_wait(acc) == 0)
+    # circuit breaker: 3 sinyal buruk/jam -> fleet istirahat
+    for i in range(3):
+        x = eng.normalize_account({"nama": f"cb{i}"})
+        x["_rt"] = {"status": "SUSPEND", "target": "-",
+                    "info": "", "jeda_sampai": 0,
+                    "macet_count": 0}
+        x["checkpoint_since"] = time.time()
+        st.accounts.append(x)
+    e._catat_sinyal_buruk()
+    cek("circuit breaker: 3 suspend/jam -> fleet istirahat 6 jam",
+        e._circuit_until() > time.time() + 20000
+        and "Circuit breaker" in e.start())
+    cek("suspend: tidak ada auto-recheck write",
+        e._recheck_checkpoint_once() == [])
+    # attempt_history persisten lewat save/load
+    acc["attempt_history"] = [time.time()]
+    st.save()
+    cek("attempt_history persisten sesudah restart",
+        len(eng.Store(os.path.join(
+            td, "accounts.json")).accounts[0]
+            ["attempt_history"]) == 1)
+
+# --- v8 fix (blocker Yus): migrasi suspend lama, circuit dari
+# insiden lama, canary tunggal global ---
+_mig = eng.normalize_account(
+    {"nama": "mig1", "checkpoint_info": "AccountSuspended",
+     "checkpoint_since": 1000000,
+     "checkpoint_recheck_at": 1000000 + 3600})
+eng.migrate_checkpoint_lama(_mig)
+cek("v8 migrasi: suspend lama v5 -> since+48 jam",
+    _mig["checkpoint_recheck_at"] == 1000000 + 48 * 3600)
+_mig2 = eng.normalize_account(
+    {"nama": "mig2", "checkpoint_info": "AccountSuspended",
+     "checkpoint_recheck_at": 1000000 + 3600})
+eng.migrate_checkpoint_lama(_mig2)
+cek("v8 migrasi: since kosong dipulihkan dari recheck-1 jam",
+    _mig2["checkpoint_since"] == 1000000
+    and _mig2["checkpoint_recheck_at"] == 1000000 + 48 * 3600)
+with tempfile.TemporaryDirectory() as td:
+    JAM.reset()
+    _now = time.time()
+    # State v5: 3 insiden cluster lama, circuit_until masih 0,
+    # suspend due sudah lewat. Load harus mengunci fleet.
+    _rows = []
+    for _i, _dt in enumerate((1800, 1200, 600)):
+        _rows.append(
+            {"nama": f"lama{_i}", "sessionid": "s",
+             "cookie_kd": "k", "cookie_token": "t",
+             "account_id": 1,
+             "checkpoint_info": "AccountSuspended",
+             "checkpoint_since": _now - _dt,
+             "checkpoint_recheck_at": _now - _dt + 3600})
+    _rows.append({"nama": "can1", "sessionid": "s",
+                  "cookie_kd": "k", "cookie_token": "t",
+                  "account_id": 2})
+    _rows.append({"nama": "can2", "sessionid": "s",
+                  "cookie_kd": "k", "cookie_token": "t",
+                  "account_id": 3, "enabled": False,
+                  "feedback_info": "FeedbackRequired",
+                  "feedback_since": _now - 300,
+                  "feedback_until": _now + 3600})
+    with open(os.path.join(td, "accounts.json"), "w") as f:
+        json.dump({"settings": {"circuit_until": 0},
+                   "accounts": _rows}, f)
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    cek("v8 migrasi load: recheck lama diperpanjang 48 jam",
+        all(a["checkpoint_recheck_at"]
+            == a["checkpoint_since"] + 48 * 3600
+            for a in st.accounts[:3]))
+    e = eng.Engine(st, lambda t: None)
+    _submit = []
+    e._submit = lambda a: _submit.append(a["nama"]) or True
+    cek("v8 circuit: insiden lama mengunci fleet saat load",
+        e._circuit_until() > _now + 5 * 3600
+        and "Circuit breaker" in e.start()
+        and _submit == [])
+    cek("v8 canary: manual pertama jadi canary tunggal",
+        "mulai jalan" in e.start_account("can1")
+        and st.settings["canary_nama"] == "can1"
+        and st.settings["canary_until"] > _now + 23 * 3600)
+    _can2 = st.find("can2")
+    cek("v8 canary: COBA LAGI akun lain ditolak, freeze utuh",
+        "ditolak" in e.start_account("can2")
+        and _can2["enabled"] is False
+        and _can2["feedback_until"] > _now
+        and _submit == ["can1"])
+    cek("v8 canary: start massal + Jalankan Ulang ditahan",
+        "canary" in e.start()
+        and "canary" in e.restart_idle()
+        and _submit == ["can1"])
+    st.save()
+    st2 = eng.Store(os.path.join(td, "accounts.json"))
+    e2 = eng.Engine(st2, lambda t: None)
+    e2._submit = lambda a: _submit.append(a["nama"]) or True
+    cek("v8 canary: persisten sesudah restart panel",
+        "ditolak" in e2.start_account("can2")
+        and _submit == ["can1"])
+    st2.settings["canary_until"] = _now - 1
+    st2.settings["circuit_until"] = _now + 3600
+    cek("v8 canary: observasi lewat, canary baru boleh",
+        "mulai jalan" in e2.start_account("can2")
+        and st2.settings["canary_nama"] == "can2")
+with tempfile.TemporaryDirectory() as td:
+    JAM.reset()
+    _now = time.time()
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    _susp = mk_acc(st, "suspmanual",
+                   checkpoint_info="AccountSuspended",
+                   checkpoint_since=_now - 50 * 3600,
+                   checkpoint_recheck_at=_now - 49 * 3600)
+    _susp["_rt"]["status"] = "SUSPEND"
+    _sehat = mk_acc(st, "sehat1")
+    st.save()
+    e = eng.Engine(st, lambda t: None)
+    _submit = []
+    e._submit = lambda a: _submit.append(a["nama"]) or True
+    e.start()
+    cek("v8 suspend manual-only: due lewat tidak ikut start",
+        _submit == ["sehat1"]
+        and _susp["_rt"]["status"] == "SUSPEND")
+    e.running = True
+    _sehat["_rt"]["status"] = "follow"
+    e.aktif["sehat1"] = e.generation
+    e.restart_idle()
+    cek("v8 suspend manual-only: Jalankan Ulang melewati",
+        _submit == ["sehat1"])
+    cek("v8 suspend manual-only: tidak claim/kerjakan tugas",
+        e._ambil_tugas(_susp) == []
+        and e._kerjakan(_susp, {"row": {"id": 1},
+                                "action": "follow"},
+                        "target") == ("suspend", False))
+    e._jalan(_susp, e.generation)
+    cek("v8 suspend manual-only: worker berhenti di tab Suspend",
+        _susp["_rt"]["status"] == "SUSPEND")
+    # cluster insiden yang sudah lama lewat: tidak mengunci lagi
+    for _i in range(3):
+        _x = mk_acc(st, f"tua{_i}")
+        _x["checkpoint_since"] = _now - 7 * 3600 + _i * 600
+    st.settings["circuit_until"] = 0
+    cek("v8 circuit: cluster lama >6 jam tidak mengunci ulang",
+        e._evaluasi_circuit(now=_now) <= _now)
+
+# --- v9: IP keluar proxy per akun di card (cache) ---
+_ipacc = {"nama": "ip1", "proxy_salt": 2}
+cek("v9 ip: valid_ip menolak teks bebas",
+    eng.valid_ip("203.0.113.7") == "203.0.113.7"
+    and eng.valid_ip("bukan-ip") == ""
+    and eng.valid_ip("1.2.3.4;rm") == "")
+cek("v9 ip: cache tampil selama TTL + salt sama",
+    eng.set_proxy_ip_cache(_ipacc, "203.0.113.7", now=1000)
+    == "203.0.113.7"
+    and eng.proxy_ip_cache(_ipacc, now=1000 + 49 * 60)
+    == "203.0.113.7")
+cek("v9 ip: cache kedaluwarsa tidak tampil",
+    eng.proxy_ip_cache(
+        _ipacc, now=1000 + eng.PROXY_IP_CACHE_TTL + 1) == "")
+_ipacc["proxy_salt"] = 3
+cek("v9 ip: salt berubah (GANTI IP) cache lama tidak tampil",
+    eng.proxy_ip_cache(_ipacc, now=1000) == "")
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    st.settings.update(proxy_on=True, proxy_host="gw.example",
+                       proxy_port=10000, proxy_user="user__cr.id",
+                       proxy_pass="rahasia-dummy")
+    _a = mk_acc(st, "ipcard1")
+    e = eng.Engine(st, lambda t: None)
+    _calls = []
+    class _R:
+        status_code = 200
+        text = "198.51.100.9"
+    _orig_get = eng.requests.get
+    eng.requests.get = lambda url, **kw: _calls.append(
+        (url, kw.get("proxies"))) or _R()
+    try:
+        _ip = e.refresh_proxy_ip(_a)
+        _ip2 = e.refresh_proxy_ip(_a)
+    finally:
+        eng.requests.get = _orig_get
+    cek("v9 ip: refresh via proxy akun + cache, 1 request saja",
+        _ip == _ip2 == "198.51.100.9" and len(_calls) == 1
+        and "sessid." in _calls[0][1]["https"]
+        and "rahasia-dummy" in _calls[0][1]["https"])
+    import dashboard as dash
+    _st = dash.status_dict(e)
+    _row = [x for x in _st["accounts"]
+            if x["nama"] == "ipcard1"][0]
+    cek("v9 ip: status card bawa IP, tanpa password proxy",
+        _row["proxy_ip"] == "198.51.100.9"
+        and "rahasia-dummy" not in json.dumps(_st))
+    cek("v9 ip: card HTML ada baris IP proxy",
+        "IP proxy:" in dash.DASH_HTML
+        and "belum dicek" in dash.DASH_HTML)
+    st.settings["proxy_on"] = False
+    _a["proxy_ip"] = ""
+    cek("v9 ip: proxy mati tidak request",
+        e.refresh_proxy_ip(_a) == "" and len(_calls) == 1)
 
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")

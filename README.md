@@ -177,12 +177,30 @@ Telegram diisi).
    itu saja kalau IP-nya lagi jelek, mis. error koneksi berulang;
    akun lain tidak berubah, akunnya di-restart biar IP baru
    langsung kepakai), **Pasang/Ganti Cookie**, **Hapus Akun**.
-   Error 429 (Too Many Requests) dan error koneksi proxy
-   (mis. `ClientConnectionError`/SSL) sekarang otomatis ganti IP
-   sendiri lalu retry tugas yang sama, maksimal 3x per tugas;
-   catatannya muncul di Riwayat. Action block
-   (`FeedbackRequired`) dan challenge tetap STOP/istirahat,
-   tidak ikut ganti IP.
+   Error 429 (Too Many Requests): akun istirahat 6 jam TANPA
+   ganti IP dan TANPA retry follow (rotasi identitas saat
+   throttling memperberat pola). Error koneksi proxy murni
+   (mis. `ClientConnectionError`/SSL) boleh ganti IP otomatis
+   maks 1x per tugas / 1x per hari. Action block
+   (`FeedbackRequired`/`growth_friction_dialog`) freeze di tab
+   Feedback; suspend/challenge/`IG_ACCOUNT_GONE` istirahat
+   48 jam di tab Suspend TANPA auto-recheck write — perbaiki
+   manual di Ig Hub / COBA LAGI sesudahnya. Proxy NYALA tapi
+   belum lengkap = panel tidak jalan sama sekali (fail-closed,
+   tidak direct IP VPS). Paralel maks 3 akun, stagger awal
+   2-5 menit, budget percobaan tulis IG 3/jam + 30/hari per
+   akun (gagal ikut dihitung, persisten), fleet 9/jam.
+   >=3 akun kena suspend/feedback/429 dalam 1 jam = circuit
+   breaker: fleet istirahat 6 jam (dihitung juga dari insiden
+   lama di data tersimpan saat panel baru nyala). Suspend lama
+   dari versi sebelumnya dimigrasi ke istirahat 48 jam dan
+   sesudahnya manual-only: tidak pernah jalan otomatis lagi,
+   hanya COBA LAGI manual. Saat circuit aktif, COBA LAGI
+   manual hanya boleh 1 akun canary global dengan observasi
+   24 jam; akun lain ditolak sampai observasi selesai.
+   Card tiap akun menampilkan IP keluar proxy-nya (dicek
+   lewat proxy akun itu saat worker-nya jalan, cache 50
+   menit; belum pernah jalan = "belum dicek").
 6. **EXPORT SEMUA AKUN** download file backup; **IMPORT** buat
    memasukkan file backup dari aplikasi HP / VPS lain.
 7. **Riwayat** di bawah: catatan suspend, sesi mati,
@@ -253,7 +271,7 @@ Kirim `/start` ke bot kamu. Perintah utama:
 - `/cookie <username>` — pasang/ganti cookie akun itu.
 - `/hapus <username>` — hapus akun (ada tombol konfirmasi).
 - `/cek` — paksa update balance/A/R sekarang.
-- `/paralel 10` — berapa akun jalan bareng (default 10).
+- `/paralel 3` — berapa akun jalan bareng (default 3, maks keras 3).
 - `/batas jam 10`, `/batas hari 240`, `/batas jeda 6` — batas tugas
   per jam, per hari, jeda antar tugas (menit). Sama seperti aplikasi.
 - `/laporan_jam 1` — laporan otomatis tiap 1 jam. `0` = mati.

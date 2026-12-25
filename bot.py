@@ -181,6 +181,13 @@ def do_login(chat_id, data):
 
 
 def _do_login_inner(chat_id, data):
+    kurang = eng.proxy_blocked(store.settings)
+    if kurang:
+        data["password"] = data["totp"] = ""
+        send(chat_id, "Login ditahan (fail-closed): Proxy NYALA "
+             "tapi " + ", ".join(kurang)
+             + ". Lengkapi proxy dulu.")
+        return
     send(chat_id, f"Login {data['username']}... (bisa 1 menit, "
                   "nunggu kode TOTP segar)")
     a = store.find(data["username"])
