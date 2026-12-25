@@ -1389,6 +1389,55 @@ class Store:
                     for a in self.accounts])),
             }, indent=2)
 
+    def export_aktif_steel_json(self):
+        """Export HANYA akun aktif buat import Panel Steel.
+
+        Aktif = enabled, sesi lengkap, bukan Feedback/Suspend/
+        STOP/macet/SESI MATI/ERROR/dimatikan. Format persis
+        import Panel Steel (app panel-steel, accounts[]).
+        Password proxy / wallet WD tidak ikut."""
+        buruk = ("STOP", "macet", "SESI MATI", "ERROR",
+                 "dimatikan", "FEEDBACK", "SUSPEND")
+        with self.lock:
+            akun = []
+            for a in self.accounts:
+                rt = a.get("_rt") or {}
+                if a.get("enabled", True) is False:
+                    continue
+                if a.get("sesi_mati") or a.get("feedback_until") \
+                        or a.get("checkpoint_recheck_at"):
+                    continue
+                if rt.get("status") in buruk:
+                    continue
+                if account_state(a) != "LENGKAP":
+                    continue
+                akun.append({
+                    "nama": a["nama"],
+                    "sessionid": a.get("sessionid") or "",
+                    "cookie_door": a.get("cookie_door") or "new",
+                    "cookie_token": a.get("cookie_token") or "",
+                    "cookie_kd": a.get("cookie_kd") or "",
+                    "account_id": a.get("account_id") or 0,
+                    "proxy_salt": a.get("proxy_salt") or 0,
+                    "history": list(a.get("history") or []),
+                    "queue": list(a.get("queue") or []),
+                    "balance": a.get("balance", -1),
+                    "approved": a.get("approved", -1),
+                    "review": a.get("review", -1),
+                    "last_action": a.get("last_action") or 0,
+                })
+            settings = {k: self.settings.get(k) for k in (
+                "paralel", "max_jam", "max_hari", "jeda_menit",
+                "proxy_on", "proxy_host", "proxy_port",
+                "proxy_user", "wd_auto")
+                if self.settings.get(k) is not None}
+            return json.dumps({
+                "app": "panel-steel", "version": 2,
+                "kind": "akun-aktif-dari-panel-tugas",
+                "exportedAt": int(time.time() * 1000),
+                "settings": settings, "accounts": akun,
+            }, indent=2)
+
     def import_json(self, text):
         """Atomic import: validate the whole file first, stop
         workers of replaced accounts and wait for them to exit,

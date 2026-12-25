@@ -2706,6 +2706,31 @@ with tempfile.TemporaryDirectory() as td:
     cek("v9 ip: proxy mati tidak request",
         e.refresh_proxy_ip(_a) == "" and len(_calls) == 1)
 
+# --- export akun aktif ke Panel Steel ---
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    st.settings.update(proxy_pass="rahasia-dummy", wd_wallet="0xrahasia")
+    def _mk(nama, **kw):
+        a = mk_acc(st, nama); a.update(kw); return a
+    _mk("aktif1")
+    _mk("aktif2"); st.accounts[-1]["_rt"]["status"] = "jeda"
+    _mk("fb1", feedback_until=9999999999)
+    _mk("sp1", checkpoint_recheck_at=9999999999)
+    _mk("mati1", sesi_mati=True)
+    _mk("off1", enabled=False)
+    _mk("macet1"); st.accounts[-1]["_rt"]["status"] = "macet"
+    _mk("stop1"); st.accounts[-1]["_rt"]["status"] = "STOP"
+    _out = json.loads(st.export_aktif_steel_json())
+    _nama = sorted(x["nama"] for x in _out["accounts"])
+    cek("export aktif: hanya akun aktif", _nama == ["aktif1", "aktif2"])
+    cek("export aktif: format panel-steel",
+        _out["app"] == "panel-steel" and _out["version"] == 2
+        and all(x["sessionid"] and x["cookie_token"] and x["cookie_kd"]
+                for x in _out["accounts"]))
+    cek("export aktif: tanpa proxy_pass/wallet",
+        "rahasia-dummy" not in json.dumps(_out)
+        and "0xrahasia" not in json.dumps(_out))
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

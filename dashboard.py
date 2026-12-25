@@ -575,6 +575,7 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <div class="settings" id="backup"><h2>Backup Semua Akun</h2>
 <p class="warn">File export isinya akses login SEMUA akun. Jangan dikirim ke siapa pun. Wallet WD tidak ikut export, demi keamanan.</p>
 <button class="save" type="button" data-act="exportAkun">EXPORT SEMUA AKUN (download file)</button>
+<button class="save primary" type="button" data-act="exportAktif">EXPORT AKUN AKTIF KE PANEL STEEL (tanpa Feedback/Suspend/STOP/macet/sesi mati)</button>
 <label style="margin-top:14px">Import file backup (dari aplikasi Panel Tugas / VPS lain)
 <input id="imp_file" type="file" accept=".json,application/json"></label>
 <button class="save" type="button" data-act="importAkun">IMPORT FILE ITU</button></div>
@@ -1094,6 +1095,23 @@ async function exportAkun(){
  document.getElementById("msg").textContent=
   "Export terdownload. File itu akses login semua akun, simpan aman.";
 }
+async function exportAktif(){
+ const pw=await mintaPassword("Export akun aktif ke Panel Steel");
+ if(pw==null)return;
+ const r=await fetch("/api/export-aktif",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({csrf:CSRF,reauth_password:pw})});
+ if(!r.ok){const d=await r.json().catch(()=>({}));
+  document.getElementById("msg").textContent=
+  d.message||("Export gagal ("+r.status+")");return}
+ const blob=await r.blob();
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(blob);
+ a.download="panel-steel-akun-aktif.json";
+ a.click();URL.revokeObjectURL(a.href);
+ document.getElementById("msg").textContent=
+  "Export akun aktif terdownload. Import file itu di Panel Steel > Setting. File = akses login, simpan aman.";
+}
 async function importAkun(){
  const f=document.getElementById("imp_file").files[0];
  if(!f){document.getElementById("msg").textContent=
@@ -1111,7 +1129,7 @@ document.addEventListener("click",e=>{
   showTab:()=>showTab(arg,el),akunFilter:()=>akunFilter(arg,el),
   wdFilter:()=>wdFilter(arg,el),setMethod:()=>setMethod(arg),
   control:()=>control(arg),logout,exportWdLog,tambahAkun,tambahSessionid,
-  importSesi,exportAkun,importAkun,tesProxy,saveSettings,
+  importSesi,exportAkun,exportAktif,importAkun,tesProxy,saveSettings,
   toggleAkun:()=>toggleAkun(nama),perbaikiSesi:()=>perbaikiSesi(nama),
   akunControl:()=>akunControl(nama,arg),
   pasangCookie:()=>pasangCookie(nama),hapusAkun:()=>hapusAkun(nama),
@@ -1553,6 +1571,15 @@ def make_handler(engine, password):
                 self._send(200, data, "application/json", {
                     "Content-Disposition":
                         'attachment; filename="panel-tugas-backup.json"'})
+            elif path == "/api/export-aktif":
+                if not self._reauth_ok(body):
+                    self._reauth_fail("export akun aktif")
+                    return
+                data = engine.store.export_aktif_steel_json().encode()
+                record_event("Export akun aktif ke Panel Steel.")
+                self._send(200, data, "application/json", {
+                    "Content-Disposition":
+                        'attachment; filename="panel-steel-akun-aktif.json"'})
             elif path == "/api/wd-log/export":
                 data = engine.store.wd_log_export_json().encode()
                 record_event("Export log withdraw dari dashboard.")
