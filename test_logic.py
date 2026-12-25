@@ -2450,6 +2450,27 @@ cek("growth friction: engine feedback, no rotasi IP, bukan checkpoint",
     and not eng.perlu_ganti_ip(
         "UnknownError: growth_friction_dialog 429 proxy error"))
 
+# --- v7: 429 rate-limit bukan Suspend (live 25 Des) ---
+cek("429: ig classify macet bukan suspend/stop",
+    ig._classify_error("ClientThrottledError",
+        "429 Client Error: Too Many Requests") == "macet"
+    and not ig.is_suspend_error("ClientThrottledError",
+        "429 Too Many Requests", {"challenge": {"x": 1}}))
+cek("429: engine bukan checkpoint, rotasi IP ya",
+    not eng.is_checkpoint(
+        "ClientThrottledError: 429 Too Many Requests")
+    and eng.perlu_ganti_ip(
+        "ClientThrottledError: 429 Too Many Requests"))
+cek("429 + suspend eksplisit: tetap checkpoint",
+    eng.is_checkpoint("AccountSuspended 429"))
+_row429 = {"nama": "uji429", "sessionid": "x",
+           "cookie_token": "t", "cookie_kd": "k",
+           "checkpoint_info":
+               "ClientThrottledError: 429 Too Many Requests",
+           "checkpoint_recheck_at": 9999999999}
+cek("429: parkir Suspend lama dibersihkan saat load",
+    eng.normalize_account(_row429)["checkpoint_recheck_at"] == 0)
+
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")
 sys.exit(1 if gagal else 0)

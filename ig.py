@@ -283,6 +283,10 @@ def is_suspend_error(name="", message="", last_json=None,
     structured signal (see _explicit_suspend_signal) overrides."""
     if name in _SUSPEND_NAMES:
         return True
+    # 429 rate-limit (live 25 Des): IP throttling, never Suspend,
+    # even if last_json is stale from an earlier response.
+    if name in ("ClientThrottledError", "RateLimitError"):
+        return False
     if _explicit_suspend_signal(last_json, own_account):
         return True
     if name in ("FeedbackRequired", "PleaseWaitFewMinutes",
@@ -339,8 +343,10 @@ def _classify_error(name="", message="", last_json=None,
     if "please wait a few minutes" in low or \
             "please_wait_few_minutes" in low:
         return "please_wait"
-    if name in ("ClientThrottledError", "RateLimitError"):
-        return "stop"
+    if name in ("ClientThrottledError", "RateLimitError") or \
+            "too many requests" in low:
+        # macet: engine rotates IP / cooldown, never Suspend tab.
+        return "macet"
     # Target/media gone, proxy/transport failures: transient or
     # target-side, never account punishment. Explicit macet so
     # engine retries/rotates per policy instead of parking.

@@ -190,6 +190,15 @@ _JANGAN_ROTASI = re.compile(
     r"|ditangguhkan|dinonaktifkan|pr\.social", re.IGNORECASE)
 
 
+_RATE_LIMIT = re.compile(
+    r"ClientThrottledError|RateLimitError|Too Many Requests|\\b429\\b",
+    re.IGNORECASE)
+
+
+def is_rate_limit(info):
+    return bool(_RATE_LIMIT.search(str(info or "")))
+
+
 def perlu_ganti_ip(info):
     """True when an IG error should auto-rotate the proxy IP.
     Callers must only pass errors from the IG/proxy leg; pr.social
@@ -248,6 +257,14 @@ def is_checkpoint(info):
     Suspend, unless a separate explicit suspend signal is present
     (exception type wins over message phrasing)."""
     teks = str(info or "")
+    # 429 alone is rate-limit, never Suspend (live 25 Des:
+    # ClientThrottledError parked in Suspend tab). Only a
+    # separate explicit suspend signal alongside it counts.
+    if is_rate_limit(teks):
+        return bool(re.search(
+            r"AccountSuspended|ChallengeRequired|challenge_required"
+            r"|checkpoint|account_disabled|disabled_account"
+            r"|suspended_account|user_suspended", teks, re.I))
     if is_feedback(teks):
         return bool(_CHECKPOINT_EKSPLISIT.search(teks))
     return bool(_CHECKPOINT.search(teks))
@@ -1507,6 +1524,15 @@ def normalize_account(row):
         a["account_id"] = 0
     if a["feedback_action"] not in ("", "follow", "like"):
         a["feedback_action"] = ""
+    # Migrasi live 25 Des: parkir Suspend yang isinya cuma 429
+    # rate-limit bukan suspend -- bersihkan, akun jalan lagi
+    # lewat jalur macet/rotasi IP biasa.
+    if a["checkpoint_recheck_at"] and \
+            is_rate_limit(a["checkpoint_info"]) and \
+            not is_checkpoint(a["checkpoint_info"]):
+        a["checkpoint_info"] = ""
+        a["checkpoint_since"] = 0
+        a["checkpoint_recheck_at"] = 0
     if not a["device"]:
         a["device"] = ig.new_device()
     return a
@@ -1575,6 +1601,13 @@ class Engine:
 
     def _tandai_checkpoint(self, a, info):
         """Park a checkpoint/suspended account for 1 hour."""
+        if is_rate_limit(info) and not is_checkpoint(info):
+            # 429: macet/cooldown + rotasi IP, bukan Suspend.
+            a["_rt"].update(status="macet", target="-",
+                            info=str(info or "")[:200],
+                            jeda_sampai=time.time() + 60)
+            self.store.save()
+            return False
         self._clear_park(a, keep="checkpoint")
         a["checkpoint_info"] = str(info or "")[:300]
         a["checkpoint_since"] = time.time()
@@ -2652,11 +2685,12 @@ class Engine:
                     return "sesi_mati", False
                 if is_please_wait(gabungan):
                     return "please_wait", False
+                if perlu_ganti_ip(fr.get("info")) and \
+                        not is_checkpoint(gabungan):
+                    return "ganti_ip", False
                 if fr.get("status") == "suspend" \
                         or is_checkpoint(gabungan):
                     return "suspend", False
-                if perlu_ganti_ip(fr.get("info")):
-                    return "ganti_ip", False
                 return ("stop" if fr.get("status") == "stop"
                         else "macet"), False
             executed = True
