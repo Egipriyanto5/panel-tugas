@@ -11,6 +11,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # engine imports ig -> instagrapi only lazily, requests must exist
 import engine as eng
+import ig
 
 gagal = []
 
@@ -2427,6 +2428,27 @@ with tempfile.TemporaryDirectory() as td:
                  "target": "https://www.instagram.com/p/ABC123xyz/"})
     cek("like invalid+valid: hanya valid yang lolos",
         [t["row"]["id"] for t in e._ambil_tugas(acc)] == [999])
+
+# --- v6: growth_friction_dialog = Feedback-like (live 25 Des) ---
+cek("growth friction: ig classify feedback bukan macet/suspend",
+    ig._classify_error("UnknownError",
+        "growth_friction_dialog") == "feedback"
+    and ig._classify_error("UnknownError", "",
+        {"error_type": "growth_friction_dialog"}) == "feedback"
+    and ig._classify_error("UnknownError", "",
+        {"growth_friction_dialog": {"title": "x"}}) == "feedback"
+    and not ig.is_suspend_error("UnknownError",
+        "growth_friction_dialog"))
+cek("growth friction + challenge eksplisit: suspend menang",
+    ig._classify_error("UnknownError",
+        "growth_friction_dialog",
+        {"challenge": {"x": 1}}) == "suspend")
+cek("growth friction: engine feedback, no rotasi IP, bukan checkpoint",
+    eng.is_feedback("UnknownError: growth_friction_dialog")
+    and not eng.is_checkpoint(
+        "UnknownError: growth_friction_dialog")
+    and not eng.perlu_ganti_ip(
+        "UnknownError: growth_friction_dialog 429 proxy error"))
 
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")

@@ -313,12 +313,15 @@ def _classify_error(name="", message="", last_json=None,
         if isinstance(last_json.get("error"), dict):
             boxes.append(last_json["error"])
         for box in boxes:
+            if box.get("growth_friction_dialog"):
+                return "feedback"
             for k in ("error_type", "message", "error"):
                 v = box.get(k)
                 if not isinstance(v, str):
                     continue
                 v = v.strip().lower()
-                if v == "feedback_required":
+                if v in ("feedback_required",
+                         "growth_friction_dialog"):
                     return "feedback"
                 if v in ("login_required", "client_login_required"):
                     return "mati"
@@ -326,7 +329,12 @@ def _classify_error(name="", message="", last_json=None,
                          "please_wait_a_few_minutes"):
                     return "please_wait"
     low = f"{name} {message or ''}".lower()
-    if "feedback_required" in low:
+    if "feedback_required" in low or \
+            "growth_friction_dialog" in low:
+        # IG anti-growth friction dialog (UnknownError live
+        # 25 Des): Feedback-like action restriction, freeze +
+        # cooldown/recheck, never macet retry / IP rotation.
+        # Explicit suspend signal above still wins.
         return "feedback"
     if "please wait a few minutes" in low or \
             "please_wait_few_minutes" in low:

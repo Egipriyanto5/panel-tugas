@@ -185,7 +185,7 @@ _ROTASI_IP = re.compile(
 _JANGAN_ROTASI = re.compile(
     r"FeedbackRequired|AccountSuspended|ChallengeRequired"
     r"|LoginRequired|ClientLoginRequired|PleaseWaitFewMinutes"
-    r"|feedback_required|temporarily blocked"
+    r"|feedback_required|growth_friction_dialog|temporarily blocked"
     r"|challenge_required|checkpoint|account_disabled"
     r"|ditangguhkan|dinonaktifkan|pr\.social", re.IGNORECASE)
 
@@ -261,7 +261,8 @@ def is_checkpoint(info):
 # success = back to Akun automatically.
 FEEDBACK_DEFAULT = 24 * 3600     # no time in message: estimate 24h
 FEEDBACK_MAX = 7 * 86400
-_FEEDBACK = re.compile(r"FeedbackRequired|feedback_required",
+_FEEDBACK = re.compile(r"FeedbackRequired|feedback_required"
+                       r"|growth_friction_dialog",
                        re.IGNORECASE)
 _FEEDBACK_WAIT = re.compile(
     r"(\d+(?:[.,]\d+)?)\s*"
