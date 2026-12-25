@@ -5,5 +5,5 @@
 # Naikkan pin hanya setelah tes login/2FA/follow/like lolos.
 instagrapi==2.18.20
 # requests/curl_cffi dipin juga: naikkan hanya sesudah tes.
-requests==2.32.3
+requests==2.34.2
 curl_cffi==0.13.0
