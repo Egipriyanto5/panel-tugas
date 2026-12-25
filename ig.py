@@ -11,6 +11,30 @@ proven Termux fix.py: delay_range [3, 8], locale id_ID, country ID,
 country_code 62, timezone_offset 25200 (+7). An existing saved session
 keeps its own device/uuids/app version untouched (set_settings as-is,
 override_app_version stays False) - stable device + IP per account.
+
+Status contract for engine (2026-12-25 debug report):
+  action()/do_action() status:
+    ok | feedback | please_wait | mati | suspend | stop | macet
+  check_session()/check_account() status:
+    aktif | feedback | please_wait | mati | suspend | macet
+  login()/login_sessionid() errors keep {ok: False, error} and add
+    status (same classification) + feedback_message.
+  Engine MUST handle the distinct statuses before any generic
+  checkpoint/feedback regex over info/feedback_message:
+    feedback    -> Feedback tab/cooldown; never Suspend tab.
+    please_wait -> cooldown/rest (PleaseWaitFewMinutes), not STOP,
+                   not sesi mati, no immediate retry/claim.
+    mati        -> sesi mati (LoginRequired/ClientLoginRequired),
+                   login ulang; no retry/claim.
+    suspend     -> explicit AccountSuspended/ChallengeRequired/
+                   CheckpointRequired or structured challenge/
+                   checkpoint/account_disabled signal only.
+    stop        -> throttled/rate-limit (legacy; IP rotation may
+                   apply per engine policy).
+    macet       -> transient/target problem; retry same task later.
+  FeedbackRequired is NEVER classified suspend from its message
+  wording (e.g. "Your account has been temporarily blocked...");
+  only a separate explicit structured suspend signal overrides it.
 """
 import json
 import re
@@ -19,15 +43,23 @@ import time
 import traceback
 import urllib.parse
 
+# Legacy name kept for importers; classification is _classify_error()
+# below, which gives feedback/please_wait/mati their own statuses
+# instead of lumping everything into "stop".
 STOP_EXCEPTIONS = (
     "FeedbackRequired",
     "PleaseWaitFewMinutes",
     "ChallengeRequired",
+    "CheckpointRequired",
     "AccountSuspended",
     "LoginRequired",
+    "ClientLoginRequired",
     "ClientThrottledError",
     "RateLimitError",
 )
+
+# Delay before the single follow/like verification retry.
+VERIFY_RETRY_DELAY = 5
 
 
 def _setup(cl):
@@ -112,6 +144,10 @@ def _client_from(settings_json, device_json, session_json,
     from the stored session fields + per-account device profile."""
     device = json.loads(device_json) if device_json else {}
     settings = json.loads(settings_json) if settings_json else None
+    if isinstance(settings, dict):
+        # Imported/stored settings never carry their own proxy:
+        # only the panel proxy argument below may set one.
+        settings.pop("proxy", None)
     session = json.loads(session_json) if session_json else {}
     cl = _new_client()
     if settings:
@@ -167,59 +203,178 @@ def _feedback_message(cl, exc=None):
     return ""
 
 
-# Suspend/checkpoint variants (Egi 25 Des: akun suspend masih
-# follow + claim tugas). IG surfaces this many ways: exception
-# AccountSuspended/ChallengeRequired, error_type
-# challenge_required/checkpoint_required/account_disabled, and
-# EN/ID wording ("account has been disabled", "akun Anda
-# ditangguhkan/dinonaktifkan"). All = berhenti total, parkir
-# tab Suspend, jangan claim tugas lagi.
+# Suspend/checkpoint variants (debug report 2026-12-25 #1/#13/#14).
+# Classification is by exception type/name FIRST. FeedbackRequired
+# is Feedback, never Suspend, unless a separate explicit structured
+# suspend signal is present (error_type account_disabled /
+# challenge_required / checkpoint_required, or a top-level
+# challenge/checkpoint object in the error response). Its message
+# wording alone ("Your account has been temporarily blocked...")
+# must not park the account in the Suspend tab: the generic phrase
+# "your account has been" and ID "diblokir" (temporarily blocked)
+# are deliberately NOT suspend patterns.
+_SUSPEND_NAMES = ("AccountSuspended", "ChallengeRequired",
+                  "CheckpointRequired")
+_SUSPEND_ERROR_TYPES = frozenset((
+    "account_disabled", "disabled_account", "suspended_account",
+    "user_suspended", "challenge_required", "checkpoint_required",
+    "account_suspended",
+))
+# Narrowed message regex: explicit disabled/suspended/checkpoint
+# wording only. No "your account has been", no bare "blocked".
 _SUSPEND_RE = re.compile(
-    r"AccountSuspended|ChallengeRequired|challenge_required"
-    r"|checkpoint|account_disabled|disabled_account"
-    r"|suspended_account|user_suspended|account.{0,30}suspend"
-    r"|suspend.{0,30}account|account.{0,30}disabled"
-    r"|disabled.{0,30}account|your account has been"
-    r"|akun.{0,30}(ditangguhkan|dinonaktifkan|diblokir|suspend)"
-    r"|(ditangguhkan|dinonaktifkan).{0,30}akun",
+    r"AccountSuspended|ChallengeRequired|CheckpointRequired"
+    r"|challenge_required|checkpoint_required|account_disabled"
+    r"|disabled_account|suspended_account|user_suspended"
+    r"|\bcheckpoint\b"
+    r"|account\s+(?:has been|is|was)\s+"
+    r"(?:permanently\s+|temporarily\s+)?(?:disabled|suspended)\b"
+    r"|\b(?:disabled|suspended)\s+account\b"
+    r"|akun(?:\s+anda|\s+kamu)?\s+(?:telah\s+|sudah\s+)?"
+    r"(?:ditangguhkan|dinonaktifkan)\b"
+    r"|(?:ditangguhkan|dinonaktifkan).{0,20}akun",
     re.IGNORECASE)
 
 
-def _json_suspend_signal(obj, depth=0):
-    """Suspend/challenge markers inside client.last_json."""
-    if depth > 6:
+def _explicit_suspend_signal(last_json, own_account=False):
+    """Structured suspend signal in KNOWN error/own-account paths
+    of last_json only -- never a recursive scan of the whole JSON
+    (a target/media/other user's nested disabled/challenge/
+    is_active=False field is not our account being suspended).
+
+    Checked paths: top-level challenge/checkpoint objects,
+    top-level and top["error"] error_type/message/error exact
+    values, and -- only when own_account=True (account_info of
+    the logged-in account) -- top["user"] active/disabled flags.
+    feedback_message is never a suspend signal by itself."""
+    if not isinstance(last_json, dict):
         return False
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            lk = str(k).lower()
-            if lk in ("challenge", "checkpoint") and v:
+    containers = [last_json]
+    err = last_json.get("error")
+    if isinstance(err, dict):
+        containers.append(err)
+    for box in containers:
+        for k in ("challenge", "checkpoint"):
+            if box.get(k):
                 return True
-            if lk in ("is_active", "is_enabled") and v is False:
+        for k in ("error_type", "message", "error"):
+            v = box.get(k)
+            if isinstance(v, str) and \
+                    v.strip().lower() in _SUSPEND_ERROR_TYPES:
                 return True
-            if lk in ("disabled", "suspended", "is_disabled",
-                      "is_suspended") and v:
+    if own_account:
+        user = last_json.get("user")
+        if isinstance(user, dict):
+            if user.get("is_active") is False or \
+                    user.get("is_enabled") is False:
                 return True
-            if lk in ("error_type", "error", "message",
-                      "feedback_message", "title") and \
-                    _SUSPEND_RE.search(str(v or "")):
-                return True
-            if _json_suspend_signal(v, depth + 1):
-                return True
-    elif isinstance(obj, list):
-        return any(_json_suspend_signal(v, depth + 1) for v in obj)
+            for k in ("disabled", "suspended", "is_disabled",
+                      "is_suspended"):
+                if user.get(k):
+                    return True
     return False
 
 
-def is_suspend_error(name="", message="", last_json=None):
-    """True = akun suspend/checkpoint: stop total, no claim."""
-    if name in ("AccountSuspended", "ChallengeRequired"):
+def is_suspend_error(name="", message="", last_json=None,
+                     own_account=False):
+    """True = akun suspend/checkpoint eksplisit: stop total,
+    no claim. FeedbackRequired/PleaseWait/LoginRequired are
+    never suspend from message wording; only a separate explicit
+    structured signal (see _explicit_suspend_signal) overrides."""
+    if name in _SUSPEND_NAMES:
         return True
-    if _SUSPEND_RE.search(f"{name} {message or ''}"):
+    if _explicit_suspend_signal(last_json, own_account):
         return True
-    return _json_suspend_signal(last_json)
+    if name in ("FeedbackRequired", "PleaseWaitFewMinutes",
+                "LoginRequired", "ClientLoginRequired"):
+        return False
+    return bool(_SUSPEND_RE.search(f"{name} {message or ''}"))
 
 
-def _extract(cl, status, info="", feedback_message=""):
+def _classify_error(name="", message="", last_json=None,
+                    own_account=False):
+    """Distinct status for engine: suspend | feedback |
+    please_wait | mati | stop | macet. Exception name wins over
+    message text; explicit structured suspend signal wins over
+    everything (separate signal, e.g. challenge object riding
+    along with another exception)."""
+    if is_suspend_error(name, message, last_json, own_account):
+        return "suspend"
+    if name == "FeedbackRequired":
+        return "feedback"
+    if name == "PleaseWaitFewMinutes":
+        return "please_wait"
+    if name in ("LoginRequired", "ClientLoginRequired"):
+        return "mati"
+    # Structured error_type/message values when the exception
+    # name itself is generic (exact values, error paths only).
+    if isinstance(last_json, dict):
+        boxes = [last_json]
+        if isinstance(last_json.get("error"), dict):
+            boxes.append(last_json["error"])
+        for box in boxes:
+            for k in ("error_type", "message", "error"):
+                v = box.get(k)
+                if not isinstance(v, str):
+                    continue
+                v = v.strip().lower()
+                if v == "feedback_required":
+                    return "feedback"
+                if v in ("login_required", "client_login_required"):
+                    return "mati"
+                if v in ("please_wait_few_minutes",
+                         "please_wait_a_few_minutes"):
+                    return "please_wait"
+    low = f"{name} {message or ''}".lower()
+    if "feedback_required" in low:
+        return "feedback"
+    if "please wait a few minutes" in low or \
+            "please_wait_few_minutes" in low:
+        return "please_wait"
+    if name in ("ClientThrottledError", "RateLimitError"):
+        return "stop"
+    # Target/media gone, proxy/transport failures: transient or
+    # target-side, never account punishment. Explicit macet so
+    # engine retries/rotates per policy instead of parking.
+    if name in ("UserNotFound", "MediaNotFound", "ClientNotFoundError",
+                "ClientConnectionError", "ClientProxyError",
+                "ProxyError", "ConnectTimeout", "ReadTimeout",
+                "ConnectionError", "SSLError", "Timeout"):
+        return "macet"
+    return "macet"
+
+
+# Phrases a legacy engine checkpoint regex would misread as
+# suspend inside a Feedback/PleaseWait message. Neutralised in
+# text returned for non-suspend statuses so Feedback can never
+# be reclassified as Suspend downstream; meaning and any wait
+# duration wording are preserved.
+_FEEDBACK_SANITIZE = (
+    (re.compile(r"your account has been", re.I), "your account was"),
+    (re.compile(r"account\s+(?:has been|is|was)\s+"
+                r"(?:permanently\s+|temporarily\s+)?"
+                r"(?:disabled|suspended)\b", re.I),
+     "account was restricted"),
+    (re.compile(r"\b(?:challenge_required|checkpoint_required|"
+                r"account_disabled|disabled_account|"
+                r"suspended_account|user_suspended|checkpoint)\b",
+                re.I), "restricted"),
+    (re.compile(r"akun(?:\s+anda|\s+kamu)?\s+"
+                r"(?:telah\s+|sudah\s+)?"
+                r"(?:ditangguhkan|dinonaktifkan|diblokir)\b", re.I),
+     "akun dibatasi sementara"),
+)
+
+
+def _sanitize_non_suspend_text(text):
+    out = str(text or "")
+    for rx, repl in _FEEDBACK_SANITIZE:
+        out = rx.sub(repl, out)
+    return out
+
+
+def _extract(cl, status, info="", feedback_message="",
+             username=""):
     settings = cl.get_settings()
     settings.pop("proxy", None)
     auth = settings.get("authorization_data") or {}
@@ -231,8 +386,11 @@ def _extract(cl, status, info="", feedback_message=""):
     if not ds and getattr(cl, "user_id", None):
         ds = str(cl.user_id)
     token = auth.get("auth_token") or ""
-    return json.dumps({
-        "ok": True,
+    out = {
+        # ok only for genuinely successful statuses; macet/
+        # feedback/suspend/... carry a refreshed session but
+        # are not success.
+        "ok": status in ("ok", "aktif", "OK"),
         "status": status,
         "info": info,
         "feedback_message": feedback_message,
@@ -242,7 +400,10 @@ def _extract(cl, status, info="", feedback_message=""):
         "auth_token": token,
         "mid": cookies.get("mid", "") or settings.get("mid", ""),
         "settings": json.dumps(settings),
-    })
+    }
+    if username:
+        out["username"] = username
+    return json.dumps(out)
 
 
 def _scrub(msg, secrets, limit=400):
@@ -459,8 +620,48 @@ def _install_2fa_wrappers(cl, totp_secret, state):
     cl._login_with_bloks_two_factor = two_factor
 
 
+class _UsernameMismatch(Exception):
+    """Session belongs to a different username than requested."""
+
+
+def _verified_username(cl, user):
+    """account_info() of the logged-in (own) account; return its
+    username only if it matches `user`. A session is never
+    accepted/saved for a different or unverifiable username
+    (debug report #20: same check on every login path)."""
+    info = cl.account_info()
+    asli = (getattr(info, "username", "") or "").strip()
+    if not asli:
+        raise _UsernameMismatch(
+            "username sesi tidak terverifikasi (account_info "
+            "tidak memberi username), sesi TIDAK disimpan")
+    if asli.lower() != (user or "").strip().lstrip("@").lower():
+        raise _UsernameMismatch(
+            "Username tidak cocok: sesi ini milik @" + asli
+            + ", bukan @" + str(user) + ". Sesi TIDAK disimpan.")
+    return asli
+
+
+def _fresh_client_like(cl, device, proxy):
+    """New client keeping the saved uuids/device profile, for a
+    password login after the saved session died or belonged to
+    a different username."""
+    uuids = cl.get_settings()["uuids"]
+    fresh = _new_client()
+    fresh.set_uuids(uuids)
+    if device.get("device_settings"):
+        fresh.set_device(device["device_settings"])
+        fresh.set_user_agent()
+    _setup(fresh)
+    if proxy:
+        fresh.set_proxy(proxy)
+    _install_password_key_fix(fresh)
+    return fresh
+
+
 def login(user, password, totp, settings_json, device_json,
           proxy=None):
+    cl = None
     try:
         from instagrapi.exceptions import LoginRequired
 
@@ -468,19 +669,28 @@ def login(user, password, totp, settings_json, device_json,
         cl = _client_from(settings_json, device_json, "", proxy)
         if cl.user_id:
             try:
-                cl.account_info()
-                return _extract(cl, "aktif")
-            except LoginRequired:
-                uuids = cl.get_settings()["uuids"]
-                cl = _new_client()
-                cl.set_uuids(uuids)
-                if device.get("device_settings"):
-                    cl.set_device(device["device_settings"])
-                    cl.set_user_agent()
-                _setup(cl)
-                if proxy:
-                    cl.set_proxy(proxy)
-                _install_password_key_fix(cl)
+                # Saved session: verify it is really this user
+                # (and not explicitly suspended) before reusing.
+                asli = _verified_username(cl, user)
+                if is_suspend_error(
+                        last_json=getattr(cl, "last_json", None),
+                        own_account=True):
+                    return json.dumps({
+                        "ok": False, "status": "suspend",
+                        "error": "AccountSuspended: sinyal "
+                                 "suspend/checkpoint eksplisit "
+                                 "di respons account_info",
+                        "feedback_message": _scrub(
+                            _feedback_message(cl),
+                            _proxy_secrets(proxy), 500)})
+                return _extract(cl, "aktif", username=asli)
+            except (LoginRequired, _UsernameMismatch):
+                # Dead session, or session of another username:
+                # fall through to password login as `user`.
+                # Feedback/PleaseWait/Checkpoint/Suspend from
+                # account_info propagate -- never hammer a
+                # password login on top of them.
+                cl = _fresh_client_like(cl, device, proxy)
         code = cl.totp_generate_code(totp.replace(" ", "")) if totp else ""
         state = {}
         _install_2fa_wrappers(cl, totp, state)
@@ -497,16 +707,33 @@ def login(user, password, totp, settings_json, device_json,
                     "ditolak. Cek 2FA akun di aplikasi Instagram. ["
                     + _diag(flags, method) + "]") from e
             raise
-        return _extract(cl, "OK")
+        # Verify the fresh session really is `user` before it
+        # is returned/saved (same check as sessionid login).
+        asli = _verified_username(cl, user)
+        return _extract(cl, "OK", username=asli)
     except Exception as e:  # noqa: BLE001
         # Full traceback to server log/journal only, secrets scrubbed.
         tb = _scrub(traceback.format_exc(),
                     [password, totp] + _proxy_secrets(proxy),
                     limit=6000)
         print(f"[login {user}] GAGAL\n{tb}", file=sys.stderr, flush=True)
-        msg = _scrub(f"{type(e).__name__}: {e}",
+        name = type(e).__name__
+        status = _classify_error(
+            name, str(e), getattr(cl, "last_json", None),
+            own_account=True)
+        if isinstance(e, _UsernameMismatch):
+            status = "username_mismatch"
+        msg = _scrub(f"{name}: {e}",
                      [password, totp] + _proxy_secrets(proxy))
-        return json.dumps({"ok": False, "error": msg})
+        if status != "suspend":
+            msg = _sanitize_non_suspend_text(msg)
+        fb_msg = _scrub(_feedback_message(cl, e),
+                        _proxy_secrets(proxy), 500)
+        if status != "suspend":
+            fb_msg = _sanitize_non_suspend_text(fb_msg)
+        return json.dumps({"ok": False, "error": msg,
+                           "status": status,
+                           "feedback_message": fb_msg})
 
 
 def parse_session_input(teks):
@@ -547,6 +774,7 @@ def login_sessionid(user, raw, device_json, proxy=None):
             "Format sessionid tidak valid (terlalu pendek / tidak "
             "ada titik dua). Salin isi sessionid lengkap dari "
             "Ig Hub, bukan nama file. Jangan login beruntun."})
+    cl = None
     try:
         device = json.loads(device_json) if device_json else {}
         cl = _new_client()
@@ -563,17 +791,29 @@ def login_sessionid(user, raw, device_json, proxy=None):
                 except Exception:
                     pass
         cl.login_by_sessionid(sessionid)
-        info = cl.account_info()
-        asli = (getattr(info, "username", "") or "").strip()
-        if asli and asli.lower() != \
-                (user or "").strip().lstrip("@").lower():
-            return json.dumps({"ok": False, "error":
-                "Username tidak cocok: sessionid ini milik @"
-                + asli + ", bukan @" + user
-                + ". Sesi TIDAK disimpan. Isi username yang benar "
-                "lalu coba lagi."})
+        # Username must be present AND match; an unverifiable
+        # session is never saved under the requested name.
+        try:
+            asli = _verified_username(cl, user)
+        except _UsernameMismatch as e:
+            return json.dumps({"ok": False,
+                               "status": "username_mismatch",
+                               "error": str(e) + " Isi username "
+                               "yang benar lalu coba lagi."})
+        if is_suspend_error(
+                last_json=getattr(cl, "last_json", None),
+                own_account=True):
+            return json.dumps({
+                "ok": False, "status": "suspend",
+                "error": "AccountSuspended: sinyal suspend/"
+                         "checkpoint eksplisit di respons "
+                         "account_info. Sesi TIDAK disimpan. "
+                         "Perbaiki dulu di Ig Hub/aplikasi IG.",
+                "feedback_message": _scrub(
+                    _feedback_message(cl), secrets, 500)})
         out = json.loads(_extract(cl, "OK",
-                                  "sessionid terverifikasi"))
+                                  "sessionid terverifikasi",
+                                  username=asli))
         # Cookie pendamping dari input ikut tersimpan di settings.
         try:
             settings = json.loads(out.get("settings") or "{}")
@@ -586,7 +826,7 @@ def login_sessionid(user, raw, device_json, proxy=None):
             if cookies.get("mid") and not settings.get("mid"):
                 settings["mid"] = cookies["mid"]
             settings.pop("proxy", None)
-            settings["username"] = asli or user
+            settings["username"] = asli
             out["settings"] = json.dumps(settings)
             if not out.get("mid"):
                 out["mid"] = cookies.get("mid", "")
@@ -594,156 +834,322 @@ def login_sessionid(user, raw, device_json, proxy=None):
                 out["csrftoken"] = cookies.get("csrftoken", "")
         except Exception:
             pass
-        out["username"] = asli or user
+        out["username"] = asli
         return json.dumps(out)
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
+        status = _classify_error(
+            name, str(e), getattr(cl, "last_json", None),
+            own_account=True)
         msg = _scrub(f"{name}: {e}", secrets)
         low = (name + " " + str(e)).lower()
-        if "checkpoint" in low or "challenge" in low or \
-                name in ("ChallengeRequired", "AccountSuspended"):
-            msg += (" | Akun kena checkpoint/challenge. Perbaiki "
-                    "dulu di Ig Hub/aplikasi IG, ambil sessionid "
-                    "baru, coba lagi. Jangan login beruntun.")
-        elif "invalid sessionid" in low or name == "AssertionError":
+        if status == "suspend":
+            # Explicit AccountSuspended/ChallengeRequired/
+            # CheckpointRequired or structured signal only.
+            msg += (" | Akun kena suspend/checkpoint/challenge "
+                    "eksplisit. Perbaiki dulu di Ig Hub/aplikasi "
+                    "IG, ambil sessionid baru, coba lagi. "
+                    "Jangan login beruntun.")
+        elif status == "feedback":
+            msg = _sanitize_non_suspend_text(msg)
+            msg += (" | FeedbackRequired: akun dibatasi "
+                    "sementara (bukan suspend). Istirahat/"
+                    "cooldown dulu, jangan login beruntun.")
+        elif status == "please_wait":
+            msg = _sanitize_non_suspend_text(msg)
+            msg += (" | PleaseWaitFewMinutes: tunggu beberapa "
+                    "menit/jam, jangan retry beruntun.")
+        elif "invalid sessionid" in low or name == "AssertionError" \
+                or status == "mati":
+            status = "mati"
             msg += (" | Sessionid ditolak/tidak valid atau sudah "
                     "mati. Ambil sessionid baru dari Ig Hub yang "
                     "sudah login. Jangan login beruntun.")
-        elif name in ("ClientThrottledError", "RateLimitError",
-                      "PleaseWaitFewMinutes"):
+        elif name in ("ClientThrottledError", "RateLimitError"):
             msg += (" | Kena rate-limit, istirahat dulu jangan "
                     "retry beruntun.")
-        return json.dumps({"ok": False, "error": msg})
+        fb_msg = _scrub(_feedback_message(cl, e), secrets, 500)
+        if status != "suspend":
+            fb_msg = _sanitize_non_suspend_text(fb_msg)
+        return json.dumps({"ok": False, "error": msg,
+                           "status": status,
+                           "feedback_message": fb_msg})
 
 
 def check_session(settings_json, device_json, session_json,
                   proxy=None):
-    """Return ok/status aktif|mati. Network errors are 'macet', not
-    proof the session died."""
+    """Return ok/status aktif|feedback|please_wait|mati|suspend|
+    macet. Network errors are 'macet', not proof the session
+    died. FeedbackRequired -> feedback (never suspend without
+    an explicit separate structured signal), PleaseWait ->
+    please_wait, LoginRequired -> mati; engine handles each
+    distinctly (see module docstring)."""
+    cl = None
     try:
         cl = _client_from(settings_json, device_json, session_json,
                           proxy)
         if not cl.user_id:
             return json.dumps({"ok": True, "status": "mati",
                                "info": "tidak ada sessionid"})
-        cl.account_info()
-        if is_suspend_error(last_json=getattr(cl, "last_json", None)):
+        info_akun = cl.account_info()
+        # account_info is the own account: only its known
+        # user/error paths may signal suspend.
+        if is_suspend_error(
+                last_json=getattr(cl, "last_json", None),
+                own_account=True):
             return json.dumps({
-                "ok": True, "status": "suspend",
+                "ok": False, "status": "suspend",
                 "info": "AccountSuspended: sinyal suspend/"
-                        "checkpoint di respons IG",
+                        "checkpoint eksplisit di respons IG",
                 "feedback_message": _scrub(
                     _feedback_message(cl), _proxy_secrets(proxy),
                     500)})
-        return _extract(cl, "aktif")
+        return _extract(cl, "aktif", username=str(
+            getattr(info_akun, "username", "") or ""))
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
-        if is_suspend_error(name, str(e),
-                            getattr(locals().get("cl"), "last_json",
-                                    None)):
-            return json.dumps({
-                "ok": True, "status": "suspend",
-                "info": _scrub(f"{name}: {e}",
-                               _proxy_secrets(proxy)),
-                "feedback_message": _scrub(
-                    _feedback_message(locals().get("cl"), e),
-                    _proxy_secrets(proxy), 500)})
-        if name == "LoginRequired":
-            return json.dumps({"ok": True, "status": "mati",
-                               "info": name})
-        return json.dumps({
-            "ok": False, "status": "macet",
-            "info": _scrub(f"{name}: {e}", _proxy_secrets(proxy)),
-            "feedback_message": _scrub(
-                _feedback_message(locals().get("cl"), e),
-                _proxy_secrets(proxy), 500)})
+        status = _classify_error(
+            name, str(e), getattr(cl, "last_json", None),
+            own_account=True)
+        if status == "stop":
+            # Throttled health check: macet, engine IP-rotation
+            # policy reads the info text as before.
+            status = "macet"
+        info = _scrub(f"{name}: {e}", _proxy_secrets(proxy))
+        fb_msg = _scrub(_feedback_message(cl, e),
+                        _proxy_secrets(proxy), 500)
+        if status != "suspend":
+            info = _sanitize_non_suspend_text(info)
+            fb_msg = _sanitize_non_suspend_text(fb_msg)
+        # Preserve refreshed session on failure when possible,
+        # same shape as action(); ok stays False unless aktif.
+        if cl is not None:
+            try:
+                return _extract(cl, status, info, fb_msg)
+            except Exception:
+                pass
+        return json.dumps({"ok": False, "status": status,
+                           "info": info,
+                           "feedback_message": fb_msg})
 
 
 def _media_pk(cl, target):
+    """Media PK from a post/reel URL (instagrapi
+    media_pk_from_url, incl. share/p/...), a full media_id
+    "{pk}_{owner_id}", a numeric PK, or a bare shortcode."""
     t = (target or "").strip()
-    m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", t)
+    if t.startswith("@") or re.fullmatch(
+            r"[A-Za-z0-9._]{1,30}", t) and "." in t:
+        raise ValueError(
+            "target like berupa username, bukan media: "
+            "tugas dilewati, bukan shortcode")
+    m = re.fullmatch(r"(\d+)_(\d+)", t)
     if m:
-        return cl.media_pk_from_code(m.group(1))
+        return m.group(1)
+    if "instagram.com/" in t or t.startswith(("http://", "https://")):
+        fn = getattr(cl, "media_pk_from_url", None)
+        if callable(fn):
+            try:
+                return str(fn(t))
+            except Exception:
+                # Fall back to the manual shortcode parse below;
+                # a share/redirect URL only media_pk_from_url
+                # can resolve re-raises as unknown target.
+                m = re.search(
+                    r"instagram\.com/(?:p|reel|reels|tv)/"
+                    r"([A-Za-z0-9_-]+)", t)
+                if not m:
+                    raise ValueError(
+                        "target like tidak dikenal (URL media "
+                        "tidak bisa di-parse)")
+                return str(cl.media_pk_from_code(m.group(1)))
+        m = re.search(
+            r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
+            t)
+        if m:
+            return str(cl.media_pk_from_code(m.group(1)))
+        raise ValueError("target like tidak dikenal")
     if re.fullmatch(r"\d{10,}", t):
         return t
     if re.fullmatch(r"[A-Za-z0-9_-]{5,30}", t):
-        return cl.media_pk_from_code(t)
+        return str(cl.media_pk_from_code(t))
     raise ValueError("target like tidak dikenal")
+
+
+def _media_id(cl, target, pk):
+    """Full media_id "{media_pk}_{owner_id}" for media_like(),
+    per instagrapi docs (media_like(media_id), not bare pk).
+    The suffix is the media OWNER id, so it must come from
+    cl.media_id(pk) -- never fabricate pk_own_user_id. A target
+    already in full form is used as-is. If media_id() is
+    unavailable/fails transiently, fall back to the bare pk
+    (older instagrapi accepts it); account-level errors
+    (feedback/suspend/please_wait/mati) propagate."""
+    t = (target or "").strip()
+    if re.fullmatch(r"\d+_\d+", t):
+        return t
+    fn = getattr(cl, "media_id", None)
+    if callable(fn):
+        try:
+            mid = str(fn(pk))
+            if re.fullmatch(r"\d+_\d+", mid):
+                return mid
+        except Exception as e:  # noqa: BLE001
+            if _classify_error(type(e).__name__, str(e),
+                               getattr(cl, "last_json",
+                                       None)) != "macet":
+                raise
+    return str(pk)
+
+
+def _media_info_fresh(cl, pk):
+    """media_info without cache when the installed instagrapi
+    supports use_cache (docs: media_info(pk, use_cache=True));
+    a cached has_liked must not decide verification."""
+    import inspect
+    try:
+        params = inspect.signature(cl.media_info).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "use_cache" in params:
+        return cl.media_info(pk, use_cache=False)
+    return cl.media_info(pk)
+
+
+def _get(obj, key, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _friendship(cl, uid):
+    """user_friendship_v1 per current docs (distinguishes
+    following vs outgoing_request); fall back to
+    user_friendship on versions without it."""
+    fn = getattr(cl, "user_friendship_v1", None)
+    if callable(fn):
+        try:
+            return fn(uid)
+        except TypeError:
+            pass
+    return cl.user_friendship(uid)
+
+
+def _verify_error_status(cl, e):
+    return _classify_error(type(e).__name__, str(e),
+                           getattr(cl, "last_json", None))
 
 
 def action(act, target, settings_json, device_json, session_json,
            proxy=None):
-    """follow|like. kind: ok | stop (freeze account) | macet."""
+    """follow|like. status: ok | feedback | please_wait | mati |
+    suspend | stop | macet (engine contract: module docstring).
+
+    Verification failure alone is NEVER suspend: follow/like
+    verification is retried once after a short delay, then
+    classified macet (target blocked/request rejected/eventual
+    consistency) unless an explicit suspend/feedback/etc.
+    signal is present."""
     cl = None
     try:
         cl = _client_from(settings_json, device_json, session_json,
                           proxy)
         if act == "like":
             pk = _media_pk(cl, target)
-            liked = cl.media_like(pk)
-            if not liked:
-                # False can mean already-liked OR silently blocked
-                # (suspend). Verify before counting it as done.
+            liked = cl.media_like(_media_id(cl, target, pk))
+            if liked:
+                return _extract(cl, "ok", "like OK")
+            # False can mean already-liked OR silently not
+            # applied. Verify fresh (use_cache=False), retry
+            # verification once after a delay. has_liked None
+            # is "unknown", distinct from False: neither counts
+            # as success nor as suspend.
+            last_state = "tidak diketahui"
+            for attempt in range(2):
+                if attempt:
+                    time.sleep(VERIFY_RETRY_DELAY)
                 try:
-                    info_m = cl.media_info(pk)
+                    info_m = _media_info_fresh(cl, pk)
                 except Exception as e:  # noqa: BLE001
-                    if is_suspend_error(
-                            type(e).__name__, str(e),
-                            getattr(cl, "last_json", None)):
+                    if _verify_error_status(cl, e) != "macet":
                         raise
-                    return _extract(
-                        cl, "macet",
-                        "like tidak terverifikasi, retry tugas sama")
-                if not getattr(info_m, "has_liked", False):
-                    return _extract(
-                        cl, "suspend",
-                        "AccountSuspended: like tidak terverifikasi "
-                        "(has_liked=False), akun mungkin suspend/"
-                        "dibatasi, berhenti total")
-            return _extract(cl, "ok", "like OK")
+                    last_state = "error verifikasi"
+                    continue
+                has_liked = _get(info_m, "has_liked", None)
+                if has_liked is True:
+                    return _extract(cl, "ok",
+                                    "like OK (sudah like)")
+                last_state = ("has_liked=None (tidak diketahui)"
+                              if has_liked is None
+                              else "has_liked=False")
+            if is_suspend_error(
+                    last_json=getattr(cl, "last_json", None)):
+                return _extract(
+                    cl, "suspend",
+                    "AccountSuspended: sinyal eksplisit di "
+                    "respons IG saat verifikasi like")
+            return _extract(
+                cl, "macet",
+                "like tidak terverifikasi setelah retry ("
+                + last_state + "), retry tugas sama; bukan "
+                "bukti akun dibatasi")
         username = (target or "").strip().lstrip("@")
         uid = cl.user_id_from_username(username)
         followed = cl.user_follow(uid)
-        # Verify the follow really landed. Suspended accounts can
-        # return False / no-op while the old code counted "sudah
-        # follow" as success and kept claiming tasks (Egi 25 Des).
-        try:
-            fr = cl.user_friendship(uid)
-        except Exception as e:  # noqa: BLE001
-            if is_suspend_error(type(e).__name__, str(e),
-                                getattr(cl, "last_json", None)):
-                raise
-            if followed:
-                return _extract(cl, "ok", "follow OK")
+        # Verify the follow really landed, retrying verification
+        # once after a delay (eventual consistency). Still
+        # unverified without an explicit signal = macet/target
+        # problem, never suspend.
+        verify_error = False
+        for attempt in range(2):
+            if attempt:
+                time.sleep(VERIFY_RETRY_DELAY)
+            try:
+                fr = _friendship(cl, uid)
+            except Exception as e:  # noqa: BLE001
+                if _verify_error_status(cl, e) != "macet":
+                    raise
+                verify_error = True
+                continue
+            verify_error = False
+            if _get(fr, "following", False) or \
+                    _get(fr, "outgoing_request", False):
+                return _extract(
+                    cl, "ok",
+                    "follow OK" if followed
+                    else "sudah follow/request terkirim")
+        if followed and verify_error:
+            # Follow call itself succeeded; only the check
+            # errored twice. Count it, as before.
+            return _extract(cl, "ok", "follow OK")
+        if is_suspend_error(
+                last_json=getattr(cl, "last_json", None)):
             return _extract(
-                cl, "macet",
-                "follow tidak terverifikasi, retry tugas sama")
-        if getattr(fr, "following", False) or \
-                getattr(fr, "outgoing_request", False):
-            return _extract(cl, "ok",
-                            "follow OK" if followed
-                            else "sudah follow/request terkirim")
+                cl, "suspend",
+                "AccountSuspended: sinyal eksplisit di respons "
+                "IG saat verifikasi follow")
         return _extract(
-            cl, "suspend",
-            "AccountSuspended: follow tidak terverifikasi "
-            "(following=False), akun mungkin suspend/dibatasi, "
-            "berhenti total")
+            cl, "macet",
+            "follow tidak terverifikasi setelah retry "
+            "(following=False), retry tugas sama; target "
+            "mungkin memblokir/request ditolak, bukan bukti "
+            "akun dibatasi")
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
-        if is_suspend_error(name, str(e),
-                            getattr(cl, "last_json", None)):
-            kind = "suspend"
-        else:
-            kind = "stop" if name in STOP_EXCEPTIONS else "macet"
+        kind = _classify_error(name, str(e),
+                               getattr(cl, "last_json", None))
         info = _scrub(f"{name}: {e}", _proxy_secrets(proxy))
         fb_msg = _scrub(_feedback_message(cl, e),
                         _proxy_secrets(proxy), 500)
+        if kind != "suspend":
+            # Feedback/PleaseWait/etc. text must never be
+            # re-read downstream as a suspend signal.
+            info = _sanitize_non_suspend_text(info)
+            fb_msg = _sanitize_non_suspend_text(fb_msg)
         # Persist any refreshed session even on failure when possible.
         if cl is not None:
             try:
-                out = json.loads(_extract(cl, kind, info, fb_msg))
-                out["ok"] = kind == "ok"
-                return json.dumps(out)
+                return _extract(cl, kind, info, fb_msg)
             except Exception:
                 pass
         return json.dumps({"ok": False, "status": kind,
@@ -830,7 +1236,8 @@ def login_account(user, password, totp, account, proxy=None):
 
 
 def check_account(account, proxy=None):
-    """status: aktif | mati | macet."""
+    """status: aktif | feedback | please_wait | mati | suspend |
+    macet (engine contract: module docstring)."""
     sess = {"sessionid": account.get("sessionid", ""),
             "ds_user_id": account.get("ds_user_id", ""),
             "csrftoken": account.get("csrftoken", ""),
@@ -846,7 +1253,8 @@ def check_account(account, proxy=None):
 
 
 def do_action(act, target, account, proxy=None):
-    """kind in status: ok | stop | macet."""
+    """status: ok | feedback | please_wait | mati | suspend |
+    stop | macet (engine contract: module docstring)."""
     sess = {"sessionid": account.get("sessionid", ""),
             "ds_user_id": account.get("ds_user_id", ""),
             "csrftoken": account.get("csrftoken", ""),

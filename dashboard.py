@@ -9,6 +9,7 @@ sessions, cookies, accounts.json, or .env.
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -21,10 +22,147 @@ from collections import deque
 
 SESSIONS = {}               # token -> {"csrf": str, "created": float}
 SESSION_LOCK = threading.Lock()
-SESSION_TTL = 7 * 86400
+SESSION_TTL = 7 * 86400        # absolute session lifetime
+SESSION_IDLE_TTL = 12 * 3600   # idle timeout
+SESSION_MAX = 5                # oldest session revoked beyond this
 TELEGRAM_ON = False
 EVENTS = deque(maxlen=50)   # (timestamp, text), newest last
 EVENTS_LOCK = threading.Lock()
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+# Login brute-force guard: per-IP + global exponential lockout.
+LOGIN_LOCK = threading.Lock()
+LOGIN_FAILS = {"ips": {}, "global": [0, 0.0, 0.0]}  # fails, locked_until, last
+BODY_LIMITS = {"/login": 4096, "/api/import": 32 * 1024 * 1024,
+               "/api/import-sesi": 2 * 1024 * 1024,
+               "/api/tambah": 512 * 1024, "/api/sessionid": 512 * 1024,
+               "/api/cookie": 512 * 1024}
+BODY_LIMIT_DEFAULT = 256 * 1024
+
+
+def valid_username(u):
+    return isinstance(u, str) and bool(USERNAME_RE.match(u)) \
+        and not u.startswith(".") and not u.endswith(".") \
+        and ".." not in u
+
+
+def _login_locked(ip, now=None):
+    """Seconds left on per-IP/global login lockout (0 = free)."""
+    now = now or time.time()
+    with LOGIN_LOCK:
+        wait = max(0.0, LOGIN_FAILS["global"][1] - now)
+        rec = LOGIN_FAILS["ips"].get(ip)
+        if rec:
+            wait = max(wait, rec[1] - now)
+        return int(wait + 0.999) if wait > 0 else 0
+
+
+def _login_failed(ip, now=None):
+    now = now or time.time()
+    with LOGIN_LOCK:
+        ips = LOGIN_FAILS["ips"]
+        if len(ips) > 1000:      # prune stale entries
+            for k in [k for k, v in ips.items() if now - v[2] > 3600]:
+                ips.pop(k, None)
+        rec = ips.setdefault(ip, [0, 0.0, 0.0])
+        if now - rec[2] > 3600:
+            rec[0] = 0
+        rec[0] += 1
+        rec[2] = now
+        if rec[0] >= 5:
+            rec[1] = now + min(30 * 2 ** (rec[0] - 5), 900)
+        g = LOGIN_FAILS["global"]
+        if now - g[2] > 3600:
+            g[0] = 0
+        g[0] += 1
+        g[2] = now
+        if g[0] >= 20:
+            g[1] = now + min(60 * 2 ** ((g[0] - 20) // 10), 600)
+
+
+def _login_success(ip):
+    with LOGIN_LOCK:
+        LOGIN_FAILS["ips"].pop(ip, None)
+
+
+def _password_ok(given, password):
+    """Constant-time compare as UTF-8 bytes: compare_digest on
+    str raises TypeError for non-ASCII, which would crash the
+    handler (and lock out a correct non-ASCII password)."""
+    if not isinstance(given, str) or not isinstance(password, str):
+        return False
+    return hmac.compare_digest(given.encode("utf-8"),
+                               password.encode("utf-8"))
+
+
+# Re-auth (export/import/hapus/wallet) brute-force guard, same
+# per-IP exponential lockout shape as login.
+REAUTH_FAILS = {}
+
+
+def _reauth_locked(ip, now=None):
+    now = now or time.time()
+    with LOGIN_LOCK:
+        rec = REAUTH_FAILS.get(ip)
+        wait = max(0.0, rec[1] - now) if rec else 0.0
+        return int(wait + 0.999) if wait > 0 else 0
+
+
+def _reauth_failed(ip, now=None):
+    now = now or time.time()
+    with LOGIN_LOCK:
+        if len(REAUTH_FAILS) > 1000:
+            for k in [k for k, v in REAUTH_FAILS.items()
+                      if now - v[2] > 3600]:
+                REAUTH_FAILS.pop(k, None)
+        rec = REAUTH_FAILS.setdefault(ip, [0, 0.0, 0.0])
+        if now - rec[2] > 3600:
+            rec[0] = 0
+        rec[0] += 1
+        rec[2] = now
+        if rec[0] >= 5:
+            rec[1] = now + min(30 * 2 ** (rec[0] - 5), 900)
+
+
+def _reauth_success(ip):
+    with LOGIN_LOCK:
+        REAUTH_FAILS.pop(ip, None)
+
+
+def _s(body, key, maxlen=100000):
+    """String field or '' (type/length validation for JSON body)."""
+    v = body.get(key)
+    return v[:maxlen] if isinstance(v, str) else ""
+
+
+def validate_import_text(text):
+    """Validate backup import before engine touches it: usernames
+    strict (anti stored-XSS), account cap, sensitive settings
+    (proxy_pass/wd_wallet) stripped. Returns (clean_text,
+    usernames, error)."""
+    if not isinstance(text, str) or not text.strip():
+        return None, [], "file kosong"
+    try:
+        root = json.loads(text)
+    except Exception:
+        return None, [], "file bukan JSON valid"
+    rows = root.get("accounts") if isinstance(root, dict) else root
+    if not isinstance(rows, list):
+        return None, [], "format file tidak dikenal"
+    if len(rows) > 500:
+        return None, [], "terlalu banyak akun (maks 500)"
+    names = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None, [], "ada baris akun tidak valid"
+        nama = row.get("nama") or row.get("username") or ""
+        if not valid_username(nama):
+            return None, [], f"username tidak valid di file: {nama!r:.40}"
+        names.append(nama)
+    if isinstance(root, dict) and isinstance(root.get("settings"), dict):
+        for k in ("proxy_pass", "wd_wallet"):
+            root["settings"].pop(k, None)
+        text = json.dumps(root)
+    return text, names, ""
 
 
 def record_event(text):
@@ -284,7 +422,8 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <div class="wrap">
 <header class="topbar"><div class="brand"><div class="brand-mark" aria-hidden="true">▦</div>
 <div><h1>Panel Tugas</h1><p>Kelola &amp; pantau semua akun</p><div class="clock" id="clock">…</div></div></div>
-<span class="pill" id="aktif">…</span></header>
+<span class="pill" id="aktif">…</span>
+<button class="btn small" type="button" data-act="logout">Logout</button></header>
 
 <section class="hero" aria-label="Ringkasan saldo">
 <div class="hero-grid"><div>
@@ -292,48 +431,48 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <p class="totalbal" id="totalbal">$0.0000</p>
 <p class="sub" id="sub">memuat…</p></div>
 <div class="hero-actions">
-<button class="btn" type="button" onclick="gotoTab('logwd')">Lihat penarikan</button>
-<button class="btn primary" type="button" onclick="gotoTambah()">+ Tambah akun</button>
+<button class="btn" type="button" data-act="gotoTab" data-arg="logwd">Lihat penarikan</button>
+<button class="btn primary" type="button" data-act="gotoTambah">+ Tambah akun</button>
 </div></div>
 
 <div class="alert" id="fb_alert" role="status"><div>
 <h2 id="fb_alert_title"></h2><p id="fb_alert_text"></p></div>
-<button class="btn small" type="button" onclick="gotoTab('feedback')">Tinjau Feedback</button></div>
+<button class="btn small" type="button" data-act="gotoTab" data-arg="feedback">Tinjau Feedback</button></div>
 <div class="alert suspendalert" id="susp_alert" role="status"><div>
 <h2 id="susp_alert_title"></h2><p id="susp_alert_text"></p></div>
-<button class="btn small" type="button" onclick="gotoTab('suspend')">Tinjau Suspend</button></div>
+<button class="btn small" type="button" data-act="gotoTab" data-arg="suspend">Tinjau Suspend</button></div>
 
 <div class="stats" aria-label="Statistik akun">
-<button class="stat" type="button" onclick="statFilter('semua')"><span class="k"><span class="dotc" style="background:#34d399"></span>Aktif</span><b><span id="st_aktif">0</span></b><span class="d">Sedang berjalan / antri</span></button>
-<button class="stat" type="button" onclick="statFilter('jeda')"><span class="k"><span class="dotc" style="background:#fbbf24"></span>Jeda</span><b><span id="st_jeda">0</span></b><span class="d">Istirahat antar tugas</span></button>
-<button class="stat" type="button" onclick="statFilter('stop')"><span class="k"><span class="dotc" style="background:#fb7185"></span>STOP</span><b><span id="st_stop">0</span></b><span class="d">Berhenti / sesi mati</span></button>
-<button class="stat" type="button" onclick="statFilter('macet')"><span class="k"><span class="dotc" style="background:#60a5fa"></span>Macet</span><b><span id="st_macet">0</span></b><span class="d">Perlu dijalankan ulang</span></button>
-<button class="stat" type="button" onclick="statFilter('siapwd')"><span class="k"><span class="dotc" style="background:#60a5fa"></span>Siap WD</span><b><span id="st_wd">0</span></b><span class="d">Saldo lewat $0.10</span></button>
+<button class="stat" type="button" data-act="statFilter" data-arg="semua"><span class="k"><span class="dotc" style="background:#34d399"></span>Aktif</span><b><span id="st_aktif">0</span></b><span class="d">Sedang berjalan / antri</span></button>
+<button class="stat" type="button" data-act="statFilter" data-arg="jeda"><span class="k"><span class="dotc" style="background:#fbbf24"></span>Jeda</span><b><span id="st_jeda">0</span></b><span class="d">Istirahat antar tugas</span></button>
+<button class="stat" type="button" data-act="statFilter" data-arg="stop"><span class="k"><span class="dotc" style="background:#fb7185"></span>STOP</span><b><span id="st_stop">0</span></b><span class="d">Berhenti / sesi mati</span></button>
+<button class="stat" type="button" data-act="statFilter" data-arg="macet"><span class="k"><span class="dotc" style="background:#60a5fa"></span>Macet</span><b><span id="st_macet">0</span></b><span class="d">Perlu dijalankan ulang</span></button>
+<button class="stat" type="button" data-act="statFilter" data-arg="siapwd"><span class="k"><span class="dotc" style="background:#60a5fa"></span>Siap WD</span><b><span id="st_wd">0</span></b><span class="d">Saldo lewat $0.10</span></button>
 </div></section>
 <div id="msg" role="status"></div>
 
 <nav class="tabs" aria-label="Bagian panel"><div class="tabs-inner" id="tabs" role="tablist">
-<button class="on" type="button" role="tab" aria-selected="true" data-tab="akun" onclick="showTab('akun',this)">Akun</button>
-<button type="button" role="tab" aria-selected="false" data-tab="feedback" onclick="showTab('feedback',this)">Feedback <span class="count" id="fb_count"></span></button>
-<button type="button" role="tab" aria-selected="false" data-tab="suspend" onclick="showTab('suspend',this)">Suspend <span class="count" id="susp_count"></span></button>
-<button type="button" role="tab" aria-selected="false" data-tab="logwd" onclick="showTab('logwd',this)">Log WD</button>
-<button type="button" role="tab" aria-selected="false" data-tab="riwayat" onclick="showTab('riwayat',this)">Riwayat</button>
-<button type="button" role="tab" aria-selected="false" data-tab="setting" onclick="showTab('setting',this)">Setting</button>
+<button class="on" type="button" role="tab" aria-selected="true" data-tab="akun" data-act="showTab" data-arg="akun">Akun</button>
+<button type="button" role="tab" aria-selected="false" data-tab="feedback" data-act="showTab" data-arg="feedback">Feedback <span class="count" id="fb_count"></span></button>
+<button type="button" role="tab" aria-selected="false" data-tab="suspend" data-act="showTab" data-arg="suspend">Suspend <span class="count" id="susp_count"></span></button>
+<button type="button" role="tab" aria-selected="false" data-tab="logwd" data-act="showTab" data-arg="logwd">Log WD</button>
+<button type="button" role="tab" aria-selected="false" data-tab="riwayat" data-act="showTab" data-arg="riwayat">Riwayat</button>
+<button type="button" role="tab" aria-selected="false" data-tab="setting" data-act="showTab" data-arg="setting">Setting</button>
 </div></nav>
 
 <section class="tabpanel on" id="tab-akun">
 <div class="panel-head"><div><h2>Akun</h2><p id="accountSummary">Memuat akun…</p></div>
-<button class="btn primary" type="button" onclick="gotoTambah()">+ Tambah akun</button></div>
+<button class="btn primary" type="button" data-act="gotoTambah">+ Tambah akun</button></div>
 <div class="toolbar">
-<div class="searchbar"><input id="akun_search" type="search" placeholder="Cari akun…" autocomplete="off" aria-label="Cari akun" oninput="akunSearch(this.value)"></div>
+<div class="searchbar"><input id="akun_search" type="search" placeholder="Cari akun…" autocomplete="off" aria-label="Cari akun"></div>
 <div class="chips" id="akun_chips" aria-label="Filter status akun">
-<button class="on" type="button" onclick="akunFilter('semua',this)">Semua</button>
-<button type="button" onclick="akunFilter('jeda',this)"><span class="dotc" style="background:#fbbf24"></span>Jeda</button>
-<button type="button" onclick="akunFilter('stop',this)"><span class="dotc" style="background:#fb7185"></span>STOP</button>
-<button type="button" onclick="akunFilter('macet',this)"><span class="dotc" style="background:#60a5fa"></span>Macet</button>
-<button type="button" onclick="akunFilter('siapwd',this)"><span class="dotc" style="background:#60a5fa"></span>Siap WD</button>
-<button type="button" onclick="akunFilter('sesimati',this)">Sesi Mati</button></div>
-<select id="akun_sort" aria-label="Urutkan akun" onchange="akunSort(this.value)">
+<button class="on" type="button" data-act="akunFilter" data-arg="semua" data-filter="semua">Semua</button>
+<button type="button" data-act="akunFilter" data-arg="jeda" data-filter="jeda"><span class="dotc" style="background:#fbbf24"></span>Jeda</button>
+<button type="button" data-act="akunFilter" data-arg="stop" data-filter="stop"><span class="dotc" style="background:#fb7185"></span>STOP</button>
+<button type="button" data-act="akunFilter" data-arg="macet" data-filter="macet"><span class="dotc" style="background:#60a5fa"></span>Macet</button>
+<button type="button" data-act="akunFilter" data-arg="siapwd" data-filter="siapwd"><span class="dotc" style="background:#60a5fa"></span>Siap WD</button>
+<button type="button" data-act="akunFilter" data-arg="sesimati" data-filter="sesimati">Sesi Mati</button></div>
+<select id="akun_sort" aria-label="Urutkan akun">
 <option value="status">Urutkan: Status</option><option value="saldo-desc">Saldo tertinggi</option>
 <option value="saldo-asc">Saldo terendah</option><option value="progres">Progres tertinggi</option>
 <option value="nama">Nama A–Z</option></select></div>
@@ -367,13 +506,13 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <div class="summary"><div class="k">Terkirim hari ini</div><div class="v" id="wd_today">$0.00</div><div class="d">Submitted, belum tentu paid</div></div>
 <div class="summary"><div class="k">Total terkirim</div><div class="v" id="wd_all">$0.00</div><div class="d">Semua catatan log</div></div></div>
 <div class="wdfilter" id="wd_filter">
-<button class="on" type="button" onclick="wdFilter('semua',this)">Semua</button>
-<button type="button" onclick="wdFilter('submitted',this)">Terkirim</button>
-<button type="button" onclick="wdFilter('repeated',this)">Sudah diajukan</button>
-<button type="button" onclick="wdFilter('error',this)">Error</button>
-<button type="button" onclick="wdFilter('skipped',this)">Dilewati</button></div>
+<button class="on" type="button" data-act="wdFilter" data-arg="semua">Semua</button>
+<button type="button" data-act="wdFilter" data-arg="submitted">Terkirim</button>
+<button type="button" data-act="wdFilter" data-arg="repeated">Sudah diajukan</button>
+<button type="button" data-act="wdFilter" data-arg="error">Error</button>
+<button type="button" data-act="wdFilter" data-arg="skipped">Dilewati</button></div>
 <div class="listcard" id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
-<button class="save" type="button" onclick="exportWdLog()">EXPORT LOG WD (download JSON, wallet tersamar)</button>
+<button class="save" type="button" data-act="exportWdLog">EXPORT LOG WD (download JSON, wallet tersamar)</button>
 </section>
 
 <section class="tabpanel" id="tab-riwayat">
@@ -390,9 +529,9 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <div class="settings" id="tambah-akun"><h2>Tambah akun</h2>
 <p class="desc">Pilih satu metode. Hanya form metode terpilih yang tampil.</p>
 <div class="segmented" role="group" aria-label="Metode tambah akun">
-<button type="button" data-method="password" aria-pressed="true" onclick="setMethod('password')">Password + TOTP</button>
-<button type="button" data-method="sessionid" aria-pressed="false" onclick="setMethod('sessionid')">Sessionid</button>
-<button type="button" data-method="json" aria-pressed="false" onclick="setMethod('json')">Import JSON</button></div>
+<button type="button" data-method="password" aria-pressed="true" data-act="setMethod" data-arg="password">Password + TOTP</button>
+<button type="button" data-method="sessionid" aria-pressed="false" data-act="setMethod" data-arg="sessionid">Sessionid</button>
+<button type="button" data-method="json" aria-pressed="false" data-act="setMethod" data-arg="json">Import JSON</button></div>
 
 <div class="method-form active" id="method-password">
 <div class="grid">
@@ -403,7 +542,7 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <label style="margin-top:12px">Cookie layanan (JSON cookie-editor, door/token/kd; boleh kosong, pasang belakangan)
 <textarea id="t_cookie"></textarea></label>
 <p class="warn">Password &amp; kunci TOTP hanya dipakai buat login saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit (nunggu kode TOTP segar). Jangan login beruntun cepat.</p>
-<button class="save primary" id="t_btn" type="button" onclick="tambahAkun()">LOGIN + TAMBAH AKUN</button></div>
+<button class="save primary" id="t_btn" type="button" data-act="tambahAkun">LOGIN + TAMBAH AKUN</button></div>
 
 <div class="method-form" id="sessionid_box">
 <h2 style="font-size:15px">Tambah / Perbaiki Akun via Sessionid</h2>
@@ -414,7 +553,7 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <label style="margin-top:12px">Cookie layanan OPSIONAL (JSON cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki akun lama, cookie lama tetap dipakai; akun baru tanpa cookie jadi BELUM COOKIE)
 <textarea id="sid_cookie"></textarea></label>
 <p class="warn">Sessionid itu akses login akun. Kolomnya tersembunyi, isinya tidak disimpan mentah dan tidak dicatat. Jangan dikirim ke siapa pun, jangan login beruntun.</p>
-<button class="save primary" id="sid_btn" type="button" onclick="tambahSessionid()">LOGIN SESSIONID</button></div>
+<button class="save primary" id="sid_btn" type="button" data-act="tambahSessionid">LOGIN SESSIONID</button></div>
 
 <div class="method-form" id="import_sesi_box">
 <h2 style="font-size:15px">Import Sesi (instagrapi JSON)</h2>
@@ -424,19 +563,19 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <label style="margin-top:12px">Tempel isi file session JSON
 <textarea id="i_json" placeholder="tempel session JSON di sini"></textarea></label>
 <label style="margin-top:12px">Atau pilih file session .json
-<input id="i_file" type="file" accept=".json,application/json" onchange="sesiFileDipilih(this)"></label>
+<input id="i_file" type="file" accept=".json,application/json"></label>
 <label style="margin-top:12px">Cookie layanan (JSON cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki sesi mati, cookie lama tetap dipakai)
 <textarea id="i_cookie"></textarea></label>
 <p class="warn">File session JSON itu akses login akun. Jangan dikirim ke siapa pun, jangan di-screenshot isinya.</p>
-<button class="save primary" id="i_btn" type="button" onclick="importSesi()">IMPORT SESI</button></div>
+<button class="save primary" id="i_btn" type="button" data-act="importSesi">IMPORT SESI</button></div>
 </div>
 
 <div class="settings" id="backup"><h2>Backup Semua Akun</h2>
 <p class="warn">File export isinya akses login SEMUA akun. Jangan dikirim ke siapa pun. Wallet WD tidak ikut export, demi keamanan.</p>
-<button class="save" type="button" onclick="exportAkun()">EXPORT SEMUA AKUN (download file)</button>
+<button class="save" type="button" data-act="exportAkun">EXPORT SEMUA AKUN (download file)</button>
 <label style="margin-top:14px">Import file backup (dari aplikasi Panel Tugas / VPS lain)
 <input id="imp_file" type="file" accept=".json,application/json"></label>
-<button class="save" type="button" onclick="importAkun()">IMPORT FILE ITU</button></div>
+<button class="save" type="button" data-act="importAkun">IMPORT FILE ITU</button></div>
 
 <div class="settings" id="tugas-batas"><h2>Tugas &amp; batas</h2>
 <p class="desc">Follow + like, batas rolling per akun. Jeda submit tugas minimal 5 detik, target sisa tugas di atas 500.</p>
@@ -455,7 +594,7 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <label>Username proxy<input id="s_proxy_user" autocomplete="off" placeholder="username__cr.id"></label>
 <label>Password proxy<input id="s_proxy_pass" type="password" autocomplete="new-password" placeholder="isi password proxy"></label></div>
 <p class="warn" id="proxy_pass_note">Password proxy hanya disimpan di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak mau mengganti yang sudah tersimpan.</p>
-<button class="save" id="proxy_test_btn" type="button" onclick="tesProxy()">SIMPAN + TES PROXY (cek IP keluar)</button></div>
+<button class="save" id="proxy_test_btn" type="button" data-act="tesProxy">SIMPAN + TES PROXY (cek IP keluar)</button></div>
 
 <div class="settings" id="auto-wd"><h2>Auto WD (USDT BEP20)</h2>
 <p class="desc">Balance akun lewat $0.10, panel langsung otomatis withdraw (dibulatkan ke bawah ke sen), tanpa tombol manual. Wallet tujuan diambil otomatis dari wallet terdaftar di akun pr.social itu sendiri. Dicek tiap balance diperbarui, sesudah tugas, tiap CEK, dan berkala tiap 5 menit.</p>
@@ -463,18 +602,27 @@ input[type=checkbox]{width:20px;height:20px;min-height:20px;accent-color:var(--m
 <label style="margin-top:12px">Wallet override (OPSIONAL, kosong = pakai wallet pr.social tiap akun; isi HAPUS buat menghapus override)
 <input id="s_wd_wallet" autocomplete="off" placeholder="kosong = wallet pr.social tiap akun"></label>
 <p class="warn" id="wd_wallet_note">Override hanya disimpan di server, yang ditampilkan cuma ujungnya, dan tidak ikut file export. Pastikan jaringan BEP20, salah wallet dana bisa hilang.</p>
-<button class="save primary" type="button" onclick="saveSettings()">SIMPAN SETTING</button></div>
+<button class="save primary" type="button" data-act="saveSettings">SIMPAN SETTING</button></div>
 </section>
 </div>
 
+<div id="reauth" style="display:none;position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.65);align-items:center;justify-content:center;padding:16px">
+<div style="background:var(--panel);border:1px solid var(--line2);border-radius:16px;padding:22px;width:min(92vw,360px)">
+<h2 id="reauth_title" style="margin:0 0 6px;font-size:17px">Konfirmasi password</h2>
+<p style="margin:0;color:var(--muted);font-size:13.5px">Aksi sensitif: masukkan ulang password dashboard.</p>
+<input id="reauth_pw" type="password" autocomplete="current-password" placeholder="Password dashboard" style="margin-top:14px">
+<div style="display:flex;gap:10px;margin-top:14px">
+<button class="btn" type="button" data-act="reauthCancel" style="flex:1">Batal</button>
+<button class="btn primary" type="button" data-act="reauthOk" style="flex:1">Lanjut</button>
+</div></div></div>
 <div class="controls"><div class="controls-inner">
 <div class="action-state" id="actionState">Memuat status…</div>
-<button class="jalan" type="button" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
-<button class="ulang" type="button" onclick="control('ulang')">↻ JALANKAN ULANG</button>
-<button type="button" onclick="control('cek')">CEK</button>
-<button class="stop" type="button" onclick="control('stop')">■ STOP SEMUA</button>
+<button class="jalan" type="button" data-act="control" data-arg="jalan">▶ JALANKAN SEMUA</button>
+<button class="ulang" type="button" data-act="control" data-arg="ulang">↻ JALANKAN ULANG</button>
+<button type="button" data-act="control" data-arg="cek">CEK</button>
+<button class="stop" type="button" data-act="control" data-arg="stop">■ STOP SEMUA</button>
 </div></div>
-<script>
+<script nonce="__NONCE__">
 const CSRF="__CSRF__";
 const COLORS=["#4f7ddf","#2ea86b","#c94f7c","#7c5cd6","#d98a2b",
 "#2b9fd9","#d94f4f","#5c8a2b"];
@@ -504,7 +652,7 @@ function gotoTambah(){showTab("setting");setMethod("password");
  document.getElementById("tambah-akun").scrollIntoView({behavior:"smooth",block:"start"});}
 function statFilter(f){showTab("akun");
  const btn=[...document.querySelectorAll("#akun_chips button")]
-  .find(b=>(b.getAttribute("onclick")||"").includes("'"+f+"'"));
+  .find(b=>b.dataset.filter===f);
  akunFilter(f,btn||document.querySelector("#akun_chips button"));
  document.querySelector(".tabs").scrollIntoView({behavior:"smooth",block:"start"});}
 function akunSort(v){sortAkun=v;if(lastData)renderAccounts(lastData);}
@@ -569,7 +717,7 @@ function renderAccounts(d){
     a.jeda_sisa>0?"Jeda, lanjut dalam "+a.jeda_sisa+" detik":
     active?"Mengerjakan tugas":a.status==="nunggu"?"Nunggu tugas/slot kosong":
     a.status==="penuh"?"Tugas penuh, cari tugas lain":"Status "+a.status;
-   return `<article class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${["STOP","ERROR"].includes(a.status)?" stopcard":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
+   return `<article class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${["STOP","ERROR"].includes(a.status)?" stopcard":""}${open?" open":""}" data-act="toggleAkun" data-nama="${nm}">
     <div class="row"><div class="avatar">${esc(a.nama[0].toUpperCase())}</div>
      <div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
      <span class="st ${esc(a.status)}">● ${esc(a.status)}</span></div>
@@ -582,21 +730,21 @@ function renderAccounts(d){
      <div class="meta"><div class="k">Sisa target</div><div class="v">${sisa} tugas</div></div>
      <div class="meta"><div class="k">Disetujui / Review</div><div class="v">A${a.a>=0?a.a:"-"} / R${a.r>=0?a.r:"-"}</div></div>
     </div>
-    ${open?`<div class="detail" onclick="event.stopPropagation()">
+    ${open?`<div class="detail">
     ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
     ${wd?'<span class="wdbadge">SIAP WD</span>':""}
     <div class="target">${esc(a.status)} → ${esc(a.target)}${jeda}</div>
     ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
     <div class="cardbtns">
-     ${sesiMati?`<button class="repair" onclick="perbaikiSesi('${nm}')">🔧 PERBAIKI SESI</button>`:""}
+     ${sesiMati?`<button class="repair" data-act="perbaikiSesi" data-nama="${nm}">🔧 PERBAIKI SESI</button>`:""}
      ${!a.enabled
-      ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ JALANKAN AKUN</button>`
+      ?`<button class="on" data-act="akunControl" data-nama="${nm}" data-arg="jalan">▶ JALANKAN AKUN</button>`
       :["STOP","ERROR","SELESAI"].includes(a.status)
-       ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI</button>`
-       :`<button class="offbtn" onclick="akunControl('${nm}','stop')">■ STOP AKUN</button>`}
-     <button onclick="akunControl('${nm}','ganti-ip')">🌐 GANTI IP</button>
-     <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
-     <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
+       ?`<button class="on" data-act="akunControl" data-nama="${nm}" data-arg="jalan">▶ COBA LAGI</button>`
+       :`<button class="offbtn" data-act="akunControl" data-nama="${nm}" data-arg="stop">■ STOP AKUN</button>`}
+     <button data-act="akunControl" data-nama="${nm}" data-arg="ganti-ip">🌐 GANTI IP</button>
+     <button data-act="pasangCookie" data-nama="${nm}">🍪 Cookie</button>
+     <button class="del" data-act="hapusAkun" data-nama="${nm}">🗑 Hapus</button>
     </div></div>`:""}
    </article>`}).join("");
 }
@@ -638,9 +786,9 @@ function renderFeedback(d){
    <div class="target">Selesai / recheck otomatis: <b>${fmtWaktu(a.feedback_until)}</b> (${fmtSisa(a.jeda_sisa)})</div>
    ${a.feedback_message?`<div class="info" title="${esc(a.feedback_message)}">${esc(a.feedback_message)}</div>`:""}
    <div class="cardbtns">
-    <button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI SEKARANG</button>
-    <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
-    <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
+    <button class="on" data-act="akunControl" data-nama="${nm}" data-arg="jalan">▶ COBA LAGI SEKARANG</button>
+    <button data-act="pasangCookie" data-nama="${nm}">🍪 Cookie</button>
+    <button class="del" data-act="hapusAkun" data-nama="${nm}">🗑 Hapus</button>
    </div></div></div>`}).join("");
 }
 function renderSuspend(d){
@@ -671,9 +819,9 @@ function renderSuspend(d){
    <div class="target">Recheck otomatis: <b>${fmtWaktu(a.suspend_until)}</b> (${fmtSisa(a.jeda_sisa)})</div>
    ${a.suspend_info?`<div class="info" title="${esc(a.suspend_info)}">${esc(a.suspend_info)}</div>`:""}
    <div class="cardbtns">
-    <button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI SEKARANG</button>
-    <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
-    <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
+    <button class="on" data-act="akunControl" data-nama="${nm}" data-arg="jalan">▶ COBA LAGI SEKARANG</button>
+    <button data-act="pasangCookie" data-nama="${nm}">🍪 Cookie</button>
+    <button class="del" data-act="hapusAkun" data-nama="${nm}">🗑 Hapus</button>
    </div></div></div>`}).join("");
 }
 async function refresh(){
@@ -803,9 +951,24 @@ async function post(path,body){
  return d;
 }
 function control(action){post("/api/control",{action})}
+async function logout(){
+ await fetch("/logout",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({csrf:CSRF})}).catch(()=>{});
+ location.reload();}
 function akunControl(nama,action){
  post("/api/akun/"+encodeURIComponent(nama)+"/"+action,{});
 }
+let reauthResolve=null;
+function mintaPassword(judul){
+ document.getElementById("reauth_title").textContent=judul;
+ const box=document.getElementById("reauth"),pw=document.getElementById("reauth_pw");
+ pw.value="";box.style.display="flex";setTimeout(()=>pw.focus(),50);
+ return new Promise(res=>{reauthResolve=res;});}
+function tutupReauth(v){
+ document.getElementById("reauth").style.display="none";
+ document.getElementById("reauth_pw").value="";
+ if(reauthResolve){reauthResolve(v);reauthResolve=null;}}
 async function saveSettings(){
  const body={};
  for(const k of["paralel","max_jam","max_hari","jeda_menit",
@@ -819,13 +982,25 @@ async function saveSettings(){
  body.wd_auto=document.getElementById("s_wd_auto").checked;
  body.wd_wallet=document.getElementById("s_wd_wallet").value.trim();
  document.getElementById("s_wd_wallet").value="";
+ if(body.wd_wallet){
+  const pw=await mintaPassword("Ganti wallet override");
+  if(pw==null){document.getElementById("msg").textContent=
+   "Ganti wallet dibatalkan.";return{message:""};}
+  body.reauth_password=pw;}
  return post("/api/settings",body);
 }
 async function tesProxy(){
+ // Endpoint khusus proxy: hanya field proxy yang disimpan+ dites,
+ // setting lain & Auto WD tidak disentuh.
  const btn=document.getElementById("proxy_test_btn");
  btn.disabled=true;btn.textContent="SIMPAN + TES PROXY... tunggu";
- await saveSettings();
- await post("/api/proxy-test",{});
+ const body={proxy_on:document.getElementById("s_proxy_on").checked,
+  proxy_host:document.getElementById("s_proxy_host").value.trim(),
+  proxy_port:parseInt(document.getElementById("s_proxy_port").value,10),
+  proxy_user:document.getElementById("s_proxy_user").value.trim(),
+  proxy_pass:document.getElementById("s_proxy_pass").value};
+ document.getElementById("s_proxy_pass").value="";
+ await post("/api/proxy-save-test",body);
  btn.disabled=false;btn.textContent="SIMPAN + TES PROXY (cek IP keluar)";
 }
 async function tambahAkun(){
@@ -894,16 +1069,21 @@ function pasangCookie(nama){
   " (JSON cookie-editor door/token/kd):");
  if(c)post("/api/cookie",{username:nama,cookie:c});
 }
-function hapusAkun(nama){
- if(confirm("Hapus akun "+nama+" permanen?"))
-  post("/api/hapus",{username:nama});
+async function hapusAkun(nama){
+ if(!confirm("Hapus akun "+nama+" permanen?"))return;
+ const pw=await mintaPassword("Hapus akun "+nama);
+ if(pw==null)return;
+ post("/api/hapus",{username:nama,reauth_password:pw});
 }
 async function exportAkun(){
+ const pw=await mintaPassword("Export semua akun");
+ if(pw==null)return;
  const r=await fetch("/api/export",{method:"POST",
   headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({csrf:CSRF})});
- if(!r.ok){document.getElementById("msg").textContent=
-  "Export gagal ("+r.status+")";return}
+  body:JSON.stringify({csrf:CSRF,reauth_password:pw})});
+ if(!r.ok){const d=await r.json().catch(()=>({}));
+  document.getElementById("msg").textContent=
+  d.message||("Export gagal ("+r.status+")");return}
  const blob=await r.blob();
  const a=document.createElement("a");
  a.href=URL.createObjectURL(blob);a.download="panel-tugas-backup.json";
@@ -915,8 +1095,35 @@ async function importAkun(){
  const f=document.getElementById("imp_file").files[0];
  if(!f){document.getElementById("msg").textContent=
   "Pilih file backup dulu.";return}
- post("/api/import",{text:await f.text()});
+ const pw=await mintaPassword("Import file backup");
+ if(pw==null)return;
+ post("/api/import",{text:await f.text(),reauth_password:pw});
 }
+document.addEventListener("click",e=>{
+ const el=e.target.closest("[data-act]");
+ if(!el)return;
+ const act=el.dataset.act,arg=el.dataset.arg,nama=el.dataset.nama;
+ if(act==="toggleAkun"&&e.target.closest(".detail"))return;
+ const fn={gotoTab:()=>gotoTab(arg),gotoTambah,statFilter:()=>statFilter(arg),
+  showTab:()=>showTab(arg,el),akunFilter:()=>akunFilter(arg,el),
+  wdFilter:()=>wdFilter(arg,el),setMethod:()=>setMethod(arg),
+  control:()=>control(arg),logout,exportWdLog,tambahAkun,tambahSessionid,
+  importSesi,exportAkun,importAkun,tesProxy,saveSettings,
+  toggleAkun:()=>toggleAkun(nama),perbaikiSesi:()=>perbaikiSesi(nama),
+  akunControl:()=>akunControl(nama,arg),
+  pasangCookie:()=>pasangCookie(nama),hapusAkun:()=>hapusAkun(nama),
+  reauthOk:()=>tutupReauth(document.getElementById("reauth_pw").value),
+  reauthCancel:()=>tutupReauth(null)}[act];
+ if(fn)fn();});
+document.getElementById("akun_search").addEventListener("input",
+ e=>akunSearch(e.target.value));
+document.getElementById("akun_sort").addEventListener("change",
+ e=>akunSort(e.target.value));
+document.getElementById("i_file").addEventListener("change",
+ e=>sesiFileDipilih(e.target));
+document.getElementById("reauth_pw").addEventListener("keydown",e=>{
+ if(e.key==="Enter")tutupReauth(e.target.value);
+ if(e.key==="Escape")tutupReauth(null);});
 function tickClock(){const n=new Date();
  document.getElementById("clock").textContent=
   n.toLocaleDateString("id-ID",{weekday:"long",day:"numeric",
@@ -943,6 +1150,13 @@ def make_handler(engine, password):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            if not headers or "Content-Security-Policy" not in headers:
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'; "
+                    "base-uri 'none'")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -959,14 +1173,91 @@ def make_handler(engine, password):
                     token = part.split("=", 1)[1]
                     with SESSION_LOCK:
                         s = SESSIONS.get(token)
-                        if s and time.time() - s["created"] < SESSION_TTL:
+                        now = time.time()
+                        if s and now - s["created"] < SESSION_TTL \
+                                and now - s.get("last_seen",
+                                                s["created"]) \
+                                < SESSION_IDLE_TTL:
+                            s["last_seen"] = now
                             return token, s
                         SESSIONS.pop(token, None)
             return None, None
 
-        def _body(self):
-            n = int(self.headers.get("Content-Length") or 0)
+        def _body(self, limit):
+            """Read body with size cap. None = error already sent."""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if n < 0:
+                self.close_connection = True
+                self._json(400, {"error": "Content-Length tidak valid",
+                                 "message": "Request tidak valid."})
+                return None
+            if n > limit:
+                self.close_connection = True
+                self._json(413, {"error": "body terlalu besar",
+                                 "message": "File/data terlalu besar "
+                                            f"(maks {limit // 1024} KB)."})
+                return None
             return self.rfile.read(n) if n else b""
+
+        def _is_https(self):
+            if os.environ.get("DASHBOARD_COOKIE_SECURE", "") \
+                    .strip().lower() in ("1", "true", "yes"):
+                return True
+            proto = (self.headers.get("X-Forwarded-Proto") or "")
+            return proto.split(",")[0].strip().lower() == "https"
+
+        def _cookie(self, token, clear=False):
+            c = (f"panel_session={token}; Path=/; HttpOnly; "
+                 "SameSite=Lax")
+            if clear:
+                c += "; Max-Age=0"
+            else:
+                c += f"; Max-Age={SESSION_TTL}"
+            if self._is_https():
+                c += "; Secure"
+            return c
+
+        def _client_ip(self):
+            # X-Forwarded-For only trusted behind own reverse proxy
+            # (DASHBOARD_TRUST_PROXY=1), else spoofable.
+            if os.environ.get("DASHBOARD_TRUST_PROXY", "") \
+                    .strip().lower() in ("1", "true", "yes"):
+                xff = self.headers.get("X-Forwarded-For") or ""
+                if xff.strip():
+                    return xff.split(",")[0].strip()
+            return self.client_address[0] if self.client_address else "?"
+
+        def _reauth_ok(self, body):
+            ip = self._client_ip()
+            self._reauth_wait = _reauth_locked(ip)
+            if self._reauth_wait:
+                return False
+            given = body.get("reauth_password")
+            if isinstance(given, str) and given and \
+                    _password_ok(given, password):
+                _reauth_success(ip)
+                return True
+            _reauth_failed(ip)
+            self._reauth_wait = _reauth_locked(ip)
+            return False
+
+        def _reauth_fail(self, what):
+            wait = getattr(self, "_reauth_wait", 0)
+            record_event(f"Re-auth GAGAL buat {what} dari "
+                         f"{self._client_ip()}.")
+            if wait:
+                self._json(429, {"error": "reauth dikunci",
+                                 "message":
+                                 "Terlalu banyak password salah. "
+                                 f"Coba lagi dalam {wait} detik."},
+                           headers={"Retry-After": str(wait)})
+                return
+            self._json(403, {"error": "reauth gagal", "message":
+                             "Password dashboard salah/kosong, "
+                             f"{what} dibatalkan."})
 
         # -- routes --
         def do_GET(self):
@@ -976,49 +1267,98 @@ def make_handler(engine, password):
                 if sess:
                     self._send(302, "", headers={"Location": "/"})
                 else:
-                    self._send(200, LOGIN_HTML.replace("__ERR__", ""))
+                    self._send(200, LOGIN_HTML.replace("__ERR__", ""),
+                               headers={"Content-Security-Policy":
+                                        "default-src 'none'; "
+                                        "style-src 'unsafe-inline'; "
+                                        "form-action 'self'; "
+                                        "frame-ancestors 'none'; "
+                                        "base-uri 'none'"})
             elif path == "/":
                 if not sess:
                     self._send(302, "", headers={"Location": "/login"})
                 else:
+                    nonce = secrets.token_urlsafe(16)
                     self._send(200, DASH_HTML.replace(
-                        "__CSRF__", sess["csrf"]))
+                        "__CSRF__", sess["csrf"]).replace(
+                        "__NONCE__", nonce),
+                        headers={"Content-Security-Policy":
+                                 "default-src 'self'; "
+                                 f"script-src 'nonce-{nonce}'; "
+                                 "style-src 'unsafe-inline'; "
+                                 "img-src 'self' data:; "
+                                 "connect-src 'self'; "
+                                 "form-action 'self'; "
+                                 "frame-ancestors 'none'; "
+                                 "base-uri 'none'"})
             elif path == "/api/status":
                 if not sess:
                     self._json(401, {"error": "login dulu"})
                 else:
                     self._json(200, status_dict(engine))
             elif path == "/logout":
-                with SESSION_LOCK:
-                    SESSIONS.pop(token, None)
-                self._send(302, "", headers={
-                    "Location": "/login",
-                    "Set-Cookie": "panel_session=; Path=/; Max-Age=0; "
-                                  "HttpOnly; SameSite=Lax"})
+                # POST+CSRF only: a GET logout is CSRF-able by
+                # any page the owner visits.
+                self._json(405, {"error": "logout lewat POST"})
             else:
                 self._json(404, {"error": "tidak ada"})
 
         def do_POST(self):
             path = urlparse(self.path).path
-            raw = self._body()
+            raw = self._body(BODY_LIMITS.get(path, BODY_LIMIT_DEFAULT))
+            if raw is None:
+                return
             if path == "/login":
+                ip = self._client_ip()
+                wait = _login_locked(ip)
+                if wait:
+                    self._send(429, LOGIN_HTML.replace(
+                        "__ERR__",
+                        f'<p class="err">Terlalu banyak percobaan. '
+                        f'Coba lagi dalam {wait} detik.</p>'),
+                        headers={"Retry-After": str(wait),
+                                 "Content-Security-Policy":
+                                 "default-src 'none'; "
+                                 "style-src 'unsafe-inline'; "
+                                 "form-action 'self'; "
+                                 "frame-ancestors 'none'; "
+                                 "base-uri 'none'"})
+                    return
                 form = parse_qs(raw.decode("utf-8", "ignore"))
                 given = (form.get("password") or [""])[0]
-                if hmac.compare_digest(given, password):
+                if _password_ok(given, password):
+                    _login_success(ip)
                     token = secrets.token_urlsafe(32)
                     with SESSION_LOCK:
+                        now = time.time()
+                        for old in [k for k, v in SESSIONS.items()
+                                    if now - v["created"]
+                                    >= SESSION_TTL]:
+                            SESSIONS.pop(old, None)
+                        while len(SESSIONS) >= SESSION_MAX:
+                            oldest = min(
+                                SESSIONS,
+                                key=lambda k: SESSIONS[k]["created"])
+                            SESSIONS.pop(oldest, None)
                         SESSIONS[token] = {
                             "csrf": secrets.token_urlsafe(24),
-                            "created": time.time()}
+                            "created": now, "last_seen": now}
                     self._send(302, "", headers={
                         "Location": "/",
-                        "Set-Cookie": f"panel_session={token}; Path=/; "
-                                      "HttpOnly; SameSite=Lax"})
+                        "Set-Cookie": self._cookie(token)})
                 else:
-                    time.sleep(1)      # slow down password guessing
+                    _login_failed(ip)
+                    record_event(f"Login dashboard GAGAL dari {ip}.")
+                    time.sleep(0.5)
                     self._send(401, LOGIN_HTML.replace(
                         "__ERR__",
-                        '<p class="err">Password salah.</p>'))
+                        '<p class="err">Password salah.</p>'),
+                        headers={"Content-Security-Policy":
+                                 "default-src 'none'; "
+                                 "style-src 'unsafe-inline'; "
+                                 "form-action 'self'; "
+                                 "frame-ancestors 'none'; "
+                                 "base-uri 'none'"})
                 return
             token, sess = self._session()
             if not sess:
@@ -1027,10 +1367,20 @@ def make_handler(engine, password):
             try:
                 body = json.loads(raw or b"{}")
             except Exception:
-                body = {}
-            if not hmac.compare_digest(str(body.get("csrf") or ""),
-                                       sess["csrf"]):
+                body = None
+            if not isinstance(body, dict):
+                self._json(400, {"error": "body harus JSON object",
+                                 "message": "Data tidak valid."})
+                return
+            if not _password_ok(str(body.get("csrf") or ""),
+                                sess["csrf"]):
                 self._json(403, {"error": "csrf tidak cocok"})
+                return
+            if path == "/logout":
+                with SESSION_LOCK:
+                    SESSIONS.pop(token, None)
+                self._json(200, {"message": "Logout."}, headers={
+                    "Set-Cookie": self._cookie("", clear=True)})
                 return
             if path.startswith("/api/akun/"):
                 parts = path.split("/")
@@ -1063,6 +1413,12 @@ def make_handler(engine, password):
                     return
                 self._json(200, {"message": msg})
             elif path == "/api/settings":
+                # Ganti/hapus wallet override = aksi sensitif.
+                if isinstance(body.get("wd_wallet"), str) and \
+                        body["wd_wallet"].strip() and \
+                        not self._reauth_ok(body):
+                    self._reauth_fail("ganti wallet")
+                    return
                 store = engine.store
                 limits = {"paralel": (1, 50), "max_jam": (1, 1000),
                           "max_hari": (1, 10000), "jeda_menit": (1, 1440)}
@@ -1137,6 +1493,26 @@ def make_handler(engine, password):
                 self._json(200, {"message": msg})
             elif path == "/api/proxy-test":
                 self._json(200, {"message": tes_proxy(engine)})
+            elif path == "/api/proxy-save-test":
+                # Simpan HANYA field proxy lalu tes. Setting lain
+                # dan Auto WD tidak disentuh sama sekali.
+                store = engine.store
+                if isinstance(body.get("proxy_on"), bool):
+                    store.settings["proxy_on"] = body["proxy_on"]
+                for k in ("proxy_host", "proxy_user"):
+                    if isinstance(body.get(k), str):
+                        store.settings[k] = eng._clean_field(body[k][:255])
+                v = body.get("proxy_port")
+                if isinstance(v, int) and 0 < v < 65536:
+                    store.settings["proxy_port"] = v
+                if isinstance(body.get("proxy_pass"), str) \
+                        and body["proxy_pass"].strip():
+                    store.settings["proxy_pass"] = \
+                        body["proxy_pass"].strip()[:512]
+                store.save()
+                msg = "Proxy disimpan. " + tes_proxy(engine)
+                record_event(msg)
+                self._json(200, {"message": msg})
             elif path == "/api/tambah":
                 self._json(200, {"message": tambah_akun(engine, body)})
             elif path == "/api/sessionid":
@@ -1145,26 +1521,30 @@ def make_handler(engine, password):
             elif path == "/api/import-sesi":
                 self._json(200, {"message": import_sesi(engine, body)})
             elif path == "/api/cookie":
-                a = engine.store.find(body.get("username") or "")
+                a = engine.store.find(_s(body, "username", 30))
                 if a is None:
                     self._json(200, {"message": "Akun tidak ada."})
                 else:
                     hasil = engine.pasang_cookie(
-                        a, body.get("cookie") or "")
+                        a, _s(body, "cookie", 200000))
                     record_event(hasil)
                     self._json(200, {"message": hasil})
             elif path == "/api/hapus":
-                a = engine.store.find(body.get("username") or "")
+                if not self._reauth_ok(body):
+                    self._reauth_fail("hapus akun")
+                    return
+                a = engine.store.find(_s(body, "username", 30))
                 if a is None:
                     self._json(200, {"message": "Akun tidak ada."})
                 else:
-                    engine.store.accounts.remove(a)
-                    engine.store.save()
-                    record_event(f"Akun {a['nama']} dihapus dari "
-                                 "dashboard.")
-                    self._json(200, {"message":
-                                     f"Akun {a['nama']} dihapus."})
+                    # Canonical name + clean timeout/save errors.
+                    msg = engine.delete_account(a["nama"])
+                    record_event(msg)
+                    self._json(200, {"message": msg})
             elif path == "/api/export":
+                if not self._reauth_ok(body):
+                    self._reauth_fail("export akun")
+                    return
                 data = engine.store.export_json().encode()
                 record_event("Export semua akun dari dashboard.")
                 self._send(200, data, "application/json", {
@@ -1177,11 +1557,30 @@ def make_handler(engine, password):
                     "Content-Disposition":
                         'attachment; filename="panel-tugas-wd-log.json"'})
             elif path == "/api/import":
+                if not self._reauth_ok(body):
+                    self._reauth_fail("import akun")
+                    return
+                clean, names, err = validate_import_text(
+                    body.get("text"))
+                if err:
+                    record_event(f"Import ditolak: {err}")
+                    self._json(200, {"message":
+                                     f"Import GAGAL: {err}."})
+                    return
+                # Stop worker akun yang akan diganti dulu.
+                for nama in names:
+                    if engine.store.find(nama) is not None:
+                        try:
+                            engine.stop_account(nama)
+                        except Exception:
+                            pass
                 try:
-                    baru, ganti = engine.store.import_json(
-                        body.get("text") or "")
+                    baru, ganti = engine.store.import_json(clean)
                     msg = (f"Import OK: {baru} akun baru, {ganti} "
                            "akun diganti. Tekan JALANKAN buat mulai.")
+                except TimeoutError as e:
+                    msg = (f"Import GAGAL: {e}. Akun lama tidak "
+                           "berubah, coba lagi sebentar.")
                 except Exception as e:
                     msg = f"Import GAGAL: {e}"
                 record_event(msg)
@@ -1221,22 +1620,85 @@ def tes_proxy(engine):
     return msg
 
 
+def _pasang_cookie(engine, a, cookie, guarded=False):
+    try:
+        return engine.pasang_cookie(a, cookie, _guarded=guarded)
+    except TypeError:
+        return engine.pasang_cookie(a, cookie)
+
+
+def _replace_wrap(engine, body, inner):
+    """Akun lama: stop worker + tunggu keluar sebelum sesi/
+    cookie diganti (replace_guard), biar worker lama tidak
+    menimpa sesi baru. Akun baru jalan langsung."""
+    username = _s(body, "username", 64).strip().lstrip("@")
+    if not username:
+        username = eng.username_from_filename(
+            _s(body, "filename", 255))
+    if not username and _s(body, "text", 2 * 1024 * 1024).strip():
+        # Import sesi tanpa username form/filename: username
+        # dari isi session JSON jadi hint guard, biar akun
+        # berjalan tidak diganti tanpa worker dihentikan (v3).
+        try:
+            username = eng.parse_session_json(
+                _s(body, "text", 2 * 1024 * 1024)).get(
+                    "username") or ""
+        except Exception:
+            username = ""
+    guard = getattr(engine, "replace_guard", None)
+    lama = engine.store.find(username) if username else None
+    if guard is not None and lama is not None:
+        # Canonical stored name, whatever capitalisation the
+        # form/filename used, so the live worker really stops.
+        username = lama["nama"]
+        body["username"] = username
+        try:
+            with guard(username):
+                msg = inner(engine, body, _guarded=True)
+            auto = body.pop("_auto_start", None)
+            if auto:
+                msg += (f" Otomatis coba lagi: "
+                        f"{engine.start_account(auto)}")
+            return msg
+        except TimeoutError as e:
+            msg = f"GAGAL {e}"
+            record_event(f"[{username}] {msg}")
+            return msg
+    return inner(engine, body)
+
+
 def tambah_akun(engine, body):
+    return _replace_wrap(engine, body, _tambah_akun_inner)
+
+
+def tambah_sessionid(engine, body):
+    return _replace_wrap(engine, body, _tambah_sessionid_inner)
+
+
+def import_sesi(engine, body):
+    return _replace_wrap(engine, body, _import_sesi_inner)
+
+
+def _tambah_akun_inner(engine, body, _guarded=False):
     """Same login+pair flow as Telegram /tambah. Password/TOTP are
     used in memory only, never stored or logged."""
-    username = (body.get("username") or "").strip().lstrip("@")
-    password = body.get("password") or ""
-    totp = (body.get("totp") or "").replace(" ", "")
-    cookie = (body.get("cookie") or "").strip()
+    username = _s(body, "username", 64).strip().lstrip("@")
+    password = _s(body, "password", 512)
+    totp = _s(body, "totp", 128).replace(" ", "")
+    cookie = _s(body, "cookie", 200000).strip()
     if not username or not password:
         return "Username dan password wajib diisi."
+    if not valid_username(username):
+        return "Username IG tidak valid (huruf/angka/titik/_ saja)."
     store = engine.store
     a = store.find(username)
-    if a is None:
+    akun_baru = a is None
+    if akun_baru:
+        # Belum masuk store: login gagal tidak meninggalkan
+        # akun kosong.
         a = eng.normalize_account({"nama": username})
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
                     "jeda_sampai": 0, "macet_count": 0}
-        store.accounts.append(a)
     out = ig.login_account(
         username, password, totp, a,
         proxy=eng.proxy_url(store.settings, username,
@@ -1247,6 +1709,8 @@ def tambah_akun(engine, body):
                + " Coba lagi, jangan login beruntun cepat.")
         record_event(f"[{username}] {msg}")
         return msg
+    if akun_baru:
+        store.accounts.append(a)
     a["settings"] = out.get("settings") or a["settings"]
     a["sessionid"] = out.get("sessionid") or a["sessionid"]
     a["ds_user_id"] = out.get("ds_user_id") or a["ds_user_id"]
@@ -1256,7 +1720,7 @@ def tambah_akun(engine, body):
     a["sesi_mati"] = False
     store.save()
     if cookie:
-        hasil = engine.pasang_cookie(a, cookie)
+        hasil = _pasang_cookie(engine, a, cookie, _guarded)
         msg = f"Login OK. {hasil}"
     elif eng.account_state(a) == "LENGKAP":
         msg = f"Login OK, {a['nama']} sudah LENGKAP. Tekan JALANKAN."
@@ -1267,18 +1731,20 @@ def tambah_akun(engine, body):
     return msg
 
 
-def tambah_sessionid(engine, body):
+def _tambah_sessionid_inner(engine, body, _guarded=False):
     """Tambah/perbaiki akun via sessionid (Ig Hub/browser), tanpa
     password. Sessionid dipakai sesaat buat verifikasi, tidak
     pernah dicatat/ditampilkan; error sudah di-scrub di ig.py.
     Akun lama: cookie pr.social kosong = cookie lama dipertahankan.
     Akun baru tanpa cookie = BELUM COOKIE. Gagal = tidak ada akun
     kosong tertinggal, sesi lama tidak ditimpa."""
-    username = (body.get("username") or "").strip().lstrip("@")
-    raw = (body.get("sessionid") or "").strip()
-    cookie = (body.get("cookie") or "").strip()
+    username = _s(body, "username", 64).strip().lstrip("@")
+    raw = _s(body, "sessionid", 200000).strip()
+    cookie = _s(body, "cookie", 200000).strip()
     if not username:
         return "Isi username IG dulu."
+    if not valid_username(username):
+        return "Username IG tidak valid (huruf/angka/titik/_ saja)."
     if not raw:
         return ("Tempel sessionid / cookie string lengkap dulu "
                 "(dari Ig Hub yang sudah login).")
@@ -1327,7 +1793,7 @@ def tambah_sessionid(engine, body):
     # Cookie kosong = cookie pr.social lama dipertahankan apa
     # adanya; hanya cookie terisi yang dipasang.
     if cookie:
-        hasil = engine.pasang_cookie(a, cookie)
+        hasil = _pasang_cookie(engine, a, cookie, _guarded)
         msg = (f"OK sesi @{a['nama']} terverifikasi hidup. "
                f"{hasil}")
     elif eng.account_state(a) == "LENGKAP":
@@ -1339,24 +1805,28 @@ def tambah_sessionid(engine, body):
                "akunnya.")
     if eng.account_state(a) == "LENGKAP" and \
             (was_sesi_mati or was_enabled or akun_lama):
-        hasil_jalan = engine.start_account(a["nama"])
-        msg += f" Otomatis coba lagi: {hasil_jalan}"
+        if _guarded:
+            body["_auto_start"] = a["nama"]
+        else:
+            hasil_jalan = engine.start_account(a["nama"])
+            msg += f" Otomatis coba lagi: {hasil_jalan}"
     record_event(msg)
     return msg
 
 
-def import_sesi(engine, body):
+def _import_sesi_inner(engine, body, _guarded=False):
     """Import one instagrapi session JSON, no password login.
 
     Mirrors Android IgPy.importSesi: full JSON saved as settings so
     the exact device/session is reused. Session content is never
     logged or echoed back.
     """
-    username = (body.get("username") or "").strip().lstrip("@")
+    username = _s(body, "username", 64).strip().lstrip("@")
     if not username:
-        username = eng.username_from_filename(body.get("filename"))
-    teks = body.get("text") or ""
-    cookie = (body.get("cookie") or "").strip()
+        username = eng.username_from_filename(
+            _s(body, "filename", 255))
+    teks = _s(body, "text", 2 * 1024 * 1024)
+    cookie = _s(body, "cookie", 200000).strip()
     if not teks.strip():
         return "Tempel session JSON atau pilih file .json dulu."
     try:
@@ -1370,6 +1840,15 @@ def import_sesi(engine, body):
     if not username:
         return ("Isi username dulu, atau pilih file .json biar "
                 "username otomatis dari nama file.")
+    if not valid_username(username):
+        return "Username IG tidak valid (huruf/angka/titik/_ saja)."
+    if sesi.get("username") and \
+            sesi["username"].lower() != username.lower():
+        msg = (f"Import sesi GAGAL: sesi di file milik "
+               f"@{sesi['username']}, bukan @{username}. "
+               "Sesi lama tidak ditimpa.")
+        record_event(f"[{username}] {msg}")
+        return msg
     teks = ""
     store = engine.store
     a = store.find(username)
@@ -1382,6 +1861,62 @@ def import_sesi(engine, body):
         a = eng.normalize_account({"nama": username})
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
                     "jeda_sampai": 0, "macet_count": 0}
+    # Verifikasi sesi dulu (hook ig.check_account / engine bila
+    # ada) sebelum menimpa sesi lama. Sesi terbukti mati = tolak,
+    # sesi lama utuh. Macet jaringan = simpan, tandai belum
+    # terverifikasi (worker yang menilai berikutnya).
+    verify_note = ""
+    checker = getattr(engine, "verify_session", None) or \
+        getattr(ig, "check_account", None)
+    if checker is not None and sesi.get("sessionid"):
+        kandidat = dict(a)
+        kandidat.update(settings=sesi["settings"],
+                        sessionid=sesi["sessionid"],
+                        ds_user_id=sesi["ds_user_id"] or
+                        a.get("ds_user_id", ""),
+                        csrftoken=sesi["csrftoken"],
+                        auth_token=sesi["auth_token"],
+                        mid=sesi["mid"])
+        try:
+            hasil_cek = checker(
+                kandidat,
+                proxy=eng.proxy_url(store.settings, username,
+                                    a.get("proxy_salt", 0)))
+            status_cek = (hasil_cek or {}).get("status", "")
+            username_cek = str(
+                (hasil_cek or {}).get("username") or "")
+        except Exception:
+            status_cek = "macet"
+            username_cek = ""
+        if username_cek and \
+                username_cek.lower() != username.lower():
+            msg = (f"Import sesi GAGAL: sesi terverifikasi milik "
+                   f"@{username_cek}, bukan @{username}. "
+                   "Sesi lama tidak ditimpa.")
+            record_event(f"[{username}] {msg}")
+            return msg
+        if status_cek != "mati" and not username_cek:
+            # Identitas sesi belum terbukti (macet/suspend/tanpa
+            # username dari IG): jangan simpan di bawah username
+            # form. Sesi lama utuh, coba lagi saat jaringan pulih.
+            msg = ("Import sesi GAGAL: username pemilik sesi "
+                   "belum terverifikasi dari IG (cek: "
+                   f"{status_cek or 'tidak ada hasil'}). Sesi lama "
+                   "tidak ditimpa, coba lagi sebentar.")
+            record_event(f"[{username}] {msg}")
+            return msg
+        if status_cek == "mati":
+            msg = ("Import sesi GAGAL: sesi di file sudah mati "
+                   "(LoginRequired). Sesi lama tidak ditimpa. "
+                   "Ambil session JSON baru dari Ig Hub.")
+            record_event(f"[{username}] {msg}")
+            return msg
+        if status_cek == "macet":
+            verify_note = (" (belum terverifikasi: jaringan/proxy "
+                           "macet saat cek, worker menilai ulang)")
+        elif status_cek == "suspend":
+            verify_note = " (sinyal suspend/checkpoint terdeteksi)"
+    if not akun_lama:
         store.accounts.append(a)
     a["settings"] = sesi["settings"]
     a["sessionid"] = sesi["sessionid"]
@@ -1410,20 +1945,24 @@ def import_sesi(engine, body):
     # Cookie kosong = cookie pr.social lama dipertahankan apa
     # adanya (tidak ditimpa); hanya cookie terisi yang dipasang.
     if cookie:
-        hasil = engine.pasang_cookie(a, cookie)
-        msg = f"Sesi {a['nama']} tersimpan. {hasil}"
+        hasil = _pasang_cookie(engine, a, cookie, _guarded)
+        msg = f"Sesi {a['nama']} tersimpan{verify_note}. {hasil}"
     elif eng.account_state(a) == "LENGKAP":
-        msg = (f"Sesi {a['nama']} tersimpan, cookie pr.social lama "
-               "tetap dipakai, status LENGKAP.")
+        msg = (f"Sesi {a['nama']} tersimpan{verify_note}, cookie "
+               "pr.social lama tetap dipakai, status LENGKAP.")
     else:
-        msg = (f"Sesi {a['nama']} tersimpan, BELUM COOKIE. Tekan "
-               "tombol Pasang/Ganti Cookie di kartunya.")
+        msg = (f"Sesi {a['nama']} tersimpan{verify_note}, BELUM "
+               "COOKIE. Tekan tombol Pasang/Ganti Cookie di "
+               "kartunya.")
     # Perbaikan sesi (akun lama / sesi mati / akun menyala):
     # langsung coba lagi tanpa nunggu tombol COBA LAGI.
     if eng.account_state(a) == "LENGKAP" and \
             (was_sesi_mati or was_enabled or akun_lama):
-        hasil_jalan = engine.start_account(a["nama"])
-        msg += f" Otomatis coba lagi: {hasil_jalan}"
+        if _guarded:
+            body["_auto_start"] = a["nama"]
+        else:
+            hasil_jalan = engine.start_account(a["nama"])
+            msg += f" Otomatis coba lagi: {hasil_jalan}"
     record_event(msg)
     return msg
 
@@ -1439,9 +1978,19 @@ def start_from_env(engine):
         port = int(os.environ.get("DASHBOARD_PORT", "18081"))
     except ValueError:
         port = 18081
-    server = ThreadingHTTPServer(("0.0.0.0", port),
+    # Default 0.0.0.0 preserves direct http://IP:port access.
+    # Safer: DASHBOARD_BIND=127.0.0.1 + HTTPS reverse proxy /
+    # SSH tunnel / Tailscale (see README "Keamanan").
+    bind = os.environ.get("DASHBOARD_BIND", "0.0.0.0").strip() \
+        or "0.0.0.0"
+    server = ThreadingHTTPServer((bind, port),
                                  make_handler(engine, password))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Dashboard web jalan di port {port} "
+    print(f"Dashboard web jalan di {bind}:{port} "
           f"(http://IP-VPS:{port})")
+    if bind == "0.0.0.0":
+        print("PERHATIAN: dashboard HTTP terbuka ke jaringan, "
+              "tidak terenkripsi. Pakai HTTPS reverse proxy / "
+              "SSH tunnel / Tailscale + DASHBOARD_BIND=127.0.0.1 "
+              "kalau bisa (README bagian Keamanan).")
     return server

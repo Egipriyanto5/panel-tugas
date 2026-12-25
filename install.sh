@@ -39,7 +39,12 @@ fi
 if [ ! -f "$(dirname "$0")/bot.py" ] || [ -z "${PANEL_IN_REPO:-}" ]; then
   if [ -d "$DIR/.git" ]; then
     echo "==> Update kode di $DIR"
-    git -C "$DIR" pull --ff-only || true
+    if ! git -C "$DIR" pull --ff-only; then
+      echo "GAGAL update kode (git pull error). Kode lama TIDAK"
+      echo "dijalankan ulang diam-diam. Cek koneksi/perubahan"
+      echo "lokal di $DIR, bereskan, lalu jalankan installer lagi."
+      exit 1
+    fi
   elif [ -f "$DIR/bot.py" ]; then
     echo "==> Folder $DIR sudah ada, pakai yang itu"
   else
@@ -53,24 +58,37 @@ fi
 
 cd "$DIR"
 mkdir -p data
+chmod 700 data 2>/dev/null || true
 
 # --- .env: tanya password dashboard kalau belum ada (input tersembunyi) ---
 if [ ! -f .env ] || ! grep -q '^DASHBOARD_PASSWORD=.' .env \
    || grep -q 'ISI_PASSWORD' .env; then
   echo ""
-  echo "Buat password dashboard (yang kuat, jangan dipakai di tempat lain)."
+  echo "Buat password dashboard (minimal 12 karakter, yang kuat,"
+  echo "jangan dipakai di tempat lain)."
   echo "Ketik passwordnya lalu Enter. Hurufnya tidak kelihatan, itu normal."
-  printf "Password dashboard: "
-  read -rs DASH_PW < /dev/tty; echo
-  printf "Ulangi password: "
-  read -rs DASH_PW2 < /dev/tty; echo
-  if [ -z "$DASH_PW" ] || [ "$DASH_PW" != "$DASH_PW2" ]; then
-    echo "Password kosong / tidak sama. Jalankan installer lagi ya."
-    exit 1
-  fi
+  while true; do
+    printf "Password dashboard: "
+    read -rs DASH_PW < /dev/tty; echo
+    printf "Ulangi password: "
+    read -rs DASH_PW2 < /dev/tty; echo
+    if [ "${#DASH_PW}" -lt 12 ]; then
+      echo "Password terlalu pendek, minimal 12 karakter. Ulangi."
+    elif [ "$DASH_PW" != "$DASH_PW2" ]; then
+      echo "Password tidak sama. Ulangi."
+    else
+      break
+    fi
+  done
   cat > .env <<EOF
 DASHBOARD_PASSWORD=$DASH_PW
 DASHBOARD_PORT=18081
+# Akses dashboard: 0.0.0.0 = langsung http://IP-VPS:18081 (tidak
+# terenkripsi). Lebih aman: ganti 127.0.0.1 lalu pakai HTTPS
+# reverse proxy / SSH tunnel / Tailscale (README: Keamanan).
+DASHBOARD_BIND=0.0.0.0
+# Isi 1 HANYA kalau di belakang reverse proxy HTTPS sendiri.
+DASHBOARD_TRUST_PROXY=0
 EOF
   chmod 600 .env
   echo "==> .env tersimpan"
@@ -81,6 +99,9 @@ PORT="${PORT:-18081}"
 # --- Jalankan: Docker kalau ada, selain itu venv + systemd ---
 if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
   echo "==> Docker ketemu, build + jalan"
+  # Container jalan non-root (uid 10001): data harus bisa ditulisnya.
+  sudo chown -R 10001:10001 data 2>/dev/null || \
+    chown -R 10001:10001 data 2>/dev/null || true
   docker compose up -d --build
   echo "==> Log: docker compose logs -f   (di folder $DIR)"
 else
@@ -125,4 +146,9 @@ else
 fi
 echo " Kalau tidak kebuka: buka port TCP $PORT di firewall VPS"
 echo " (Tencent Cloud: Firewall > tambah aturan inbound TCP $PORT)."
+echo " PERHATIAN: HTTP publik tidak terenkripsi (risiko diterima"
+echo " pemilik), password/cookie bisa"
+echo " disadap di jaringan. Lebih aman pakai HTTPS reverse proxy"
+echo " / SSH tunnel / Tailscale + DASHBOARD_BIND=127.0.0.1 di .env"
+echo " (cara di README bagian Keamanan)."
 echo "=================================================="

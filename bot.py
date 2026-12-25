@@ -9,6 +9,7 @@ never stored or logged; only the session JSON is kept.
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -42,8 +43,66 @@ TG = f"https://api.telegram.org/bot{TOKEN}"
 TELEGRAM_ON = bool(TOKEN) and "ISI_" not in TOKEN and bool(ADMIN_IDS)
 
 store = eng.Store(DATA_FILE)
-conversations = {}          # chat_id -> {step, data}
+conversations = {}          # chat_id -> {step, data, ts}
 conv_lock = threading.Lock()
+CONV_TTL = 600              # secret conversation expires in 10 min
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+OFFSET_FILE = os.path.join(os.path.dirname(DATA_FILE) or ".",
+                           "telegram_offset.json")
+
+
+def valid_username(u):
+    return isinstance(u, str) and bool(USERNAME_RE.match(u)) \
+        and not u.startswith(".") and not u.endswith(".") \
+        and ".." not in u
+
+
+def load_offset():
+    try:
+        return int(json.load(open(OFFSET_FILE)).get("offset") or 0)
+    except Exception:
+        return 0
+
+
+def save_offset(offset):
+    try:
+        os.makedirs(os.path.dirname(OFFSET_FILE) or ".", exist_ok=True)
+        tmp = OFFSET_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"offset": offset}, f)
+        os.replace(tmp, OFFSET_FILE)
+    except Exception:
+        pass
+
+
+def conv_set(chat_id, step, data):
+    with conv_lock:
+        conversations[chat_id] = {"step": step, "data": data,
+                                  "ts": time.time()}
+
+
+def conv_get(chat_id):
+    """Live conversation or None; expired ones (with any secret
+    already typed) are dropped."""
+    with conv_lock:
+        conv = conversations.get(chat_id)
+        if conv and time.time() - conv.get("ts", 0) > CONV_TTL:
+            conversations.pop(chat_id, None)
+            if isinstance(conv.get("data"), dict):
+                conv["data"].clear()
+            return None
+        return conv
+
+
+def hapus_pesan(chat_id, msg_id):
+    """Delete a secret message and CHECK the result."""
+    out = tg("deleteMessage", chat_id=chat_id, message_id=msg_id)
+    if not (isinstance(out, dict) and out.get("ok")):
+        send(chat_id, "PERHATIAN: pesan rahasia tadi GAGAL kuhapus "
+                      "otomatis. Hapus manual pesan itu sekarang ya.")
+        return False
+    return True
 
 
 def tg(method, **params):
@@ -103,12 +162,25 @@ def akun_text():
 
 
 def start_tambah(chat_id):
-    with conv_lock:
-        conversations[chat_id] = {"step": "username", "data": {}}
+    conv_set(chat_id, "username", {})
     send(chat_id, "Kirim username IG-nya bro (tanpa @). /batal buat batal.")
 
 
 def do_login(chat_id, data):
+    a_lama = store.find(data["username"])
+    guard = getattr(engine, "replace_guard", None)
+    if a_lama is not None and guard is not None:
+        try:
+            with guard(data["username"]):
+                _do_login_inner(chat_id, data)
+        except TimeoutError as e:
+            data["password"] = data["totp"] = ""
+            send(chat_id, f"GAGAL {e}")
+        return
+    _do_login_inner(chat_id, data)
+
+
+def _do_login_inner(chat_id, data):
     send(chat_id, f"Login {data['username']}... (bisa 1 menit, "
                   "nunggu kode TOTP segar)")
     a = store.find(data["username"])
@@ -137,9 +209,7 @@ def do_login(chat_id, data):
     if eng.account_state(a) == "LENGKAP":
         send(chat_id, f"Login OK, {a['nama']} sudah LENGKAP. /jalan")
         return
-    with conv_lock:
-        conversations[chat_id] = {"step": "cookie",
-                                  "data": {"username": a["nama"]}}
+    conv_set(chat_id, "cookie", {"username": a["nama"]})
     send(chat_id, "Login OK. Sekarang tempel cookie layanan akun ini "
                   "(JSON dari cookie-editor, isinya door/token/kd). "
                   "Pesan cookie langsung kuhapus setelah dibaca.")
@@ -157,17 +227,23 @@ def do_cookie(chat_id, username, teks):
 
 def handle_text(chat_id, msg_id, text):
     text = (text or "").strip()
-    with conv_lock:
-        conv = conversations.get(chat_id)
+    conv = conv_get(chat_id)
     if conv and not text.startswith("/"):
+        conv["ts"] = time.time()
         step, data = conv["step"], conv["data"]
         if step == "username":
-            data["username"] = text.lstrip("@")
+            username = text.lstrip("@")
+            if not valid_username(username):
+                send(chat_id, "Username IG tidak valid (huruf/angka/"
+                              "titik/_ saja). Kirim ulang, /batal "
+                              "buat batal.")
+                return
+            data["username"] = username
             conv["step"] = "password"
             send(chat_id, "Kirim password IG-nya. Pesan password "
                           "langsung kuhapus, tidak disimpan.")
         elif step == "password":
-            tg("deleteMessage", chat_id=chat_id, message_id=msg_id)
+            hapus_pesan(chat_id, msg_id)
             data["password"] = text
             conv["step"] = "totp"
             send(chat_id, "Kirim kunci TOTP 2FA-nya (kode rahasia "
@@ -175,14 +251,14 @@ def handle_text(chat_id, msg_id, text):
                           "tanpa 2FA, kirim tanda - . Pesan langsung "
                           "kuhapus, tidak disimpan.")
         elif step == "totp":
-            tg("deleteMessage", chat_id=chat_id, message_id=msg_id)
+            hapus_pesan(chat_id, msg_id)
             data["totp"] = "" if text == "-" else text.replace(" ", "")
             with conv_lock:
                 conversations.pop(chat_id, None)
             threading.Thread(target=do_login, args=(chat_id, data),
                              daemon=True).start()
         elif step == "cookie":
-            tg("deleteMessage", chat_id=chat_id, message_id=msg_id)
+            hapus_pesan(chat_id, msg_id)
             username = data["username"]
             with conv_lock:
                 conversations.pop(chat_id, None)
@@ -214,9 +290,7 @@ def handle_text(chat_id, msg_id, text):
         elif store.find(arg) is None:
             send(chat_id, f"Akun {arg} tidak ada. /tambah dulu.")
         else:
-            with conv_lock:
-                conversations[chat_id] = {"step": "cookie",
-                                          "data": {"username": arg}}
+            conv_set(chat_id, "cookie", {"username": arg})
             send(chat_id, f"Tempel cookie layanan buat {arg} "
                           "(JSON cookie-editor). Pesan langsung kuhapus.")
     elif cmd == "/hapus":
@@ -279,11 +353,27 @@ def handle_text(chat_id, msg_id, text):
 
 def handle_document(chat_id, doc):
     try:
+        if int(doc.get("file_size") or 0) > 32 * 1024 * 1024:
+            send(chat_id, "Import GAGAL: file terlalu besar (maks 32 MB).")
+            return
         info = tg("getFile", file_id=doc["file_id"])
         path = info["result"]["file_path"]
         r = requests.get(
             f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=60)
-        baru, ganti = store.import_json(r.text)
+        if len(r.content) > 32 * 1024 * 1024:
+            send(chat_id, "Import GAGAL: file terlalu besar (maks 32 MB).")
+            return
+        clean, names, err = dashboard.validate_import_text(r.text)
+        if err:
+            send(chat_id, f"Import GAGAL: {err}.")
+            return
+        for nama in names:      # stop worker akun yang diganti
+            if store.find(nama) is not None:
+                try:
+                    engine.stop_account(nama)
+                except Exception:
+                    pass
+        baru, ganti = store.import_json(clean)
         send(chat_id, f"Import OK: {baru} akun baru, {ganti} akun "
                       "diganti. /akun buat cek, /jalan buat mulai.")
     except Exception as e:
@@ -298,9 +388,9 @@ def handle_callback(cb):
         nama = data.split(":", 1)[1]
         a = store.find(nama)
         if a:
-            store.accounts.remove(a)
-            store.save()
-            send(chat_id, f"Akun {nama} dihapus.")
+            # delete_account: mutex replace/delete/import +
+            # stop worker + token, pesan bersih saat timeout.
+            send(chat_id, engine.delete_account(nama))
     else:
         send(chat_id, "Batal.")
 
@@ -343,7 +433,7 @@ def main():
     me = tg("getMe")
     print("Bot jalan:", (me.get("result") or {}).get("username"))
     notify_admin("Panel Tugas nyala. /status buat lihat dashboard.")
-    offset = 0
+    offset = load_offset()
     while True:
         try:
             r = requests.get(f"{TG}/getUpdates",
@@ -371,6 +461,10 @@ def main():
                     handle_text(chat_id, msg["message_id"], msg["text"])
             except Exception as e:
                 print("update error:", type(e).__name__, e)
+            finally:
+                # Persist AFTER handling: restart does not replay
+                # old commands (incl. secret messages).
+                save_offset(offset)
 
 
 if __name__ == "__main__":

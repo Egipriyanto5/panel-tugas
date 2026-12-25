@@ -1,3 +1,9 @@
-instagrapi>=2.0,<3
-requests>=2.31,<3
-curl_cffi>=0.7
+# instagrapi dipin persis: ig.py memakai private API 2.x
+# (password_publickeys, _login_with_bloks_two_factor,
+# user_friendship, media_like). 2.18.20 = rilis 2.x terakhir
+# yang terpasang di VPS selama ini; 3.x mengubah API itu.
+# Naikkan pin hanya setelah tes login/2FA/follow/like lolos.
+instagrapi==2.18.20
+# requests/curl_cffi dipin juga: naikkan hanya sesudah tes.
+requests==2.32.3
+curl_cffi==0.13.0

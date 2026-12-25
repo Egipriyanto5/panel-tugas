@@ -16,6 +16,8 @@ Mirrors the Android app Engine.java:
 - withdraw log terpisah: data/wd-log.json (maks 500 catatan,
   wallet cuma ujung tersamar)
 """
+import contextlib
+import copy
 import datetime
 import hashlib
 import json
@@ -25,6 +27,7 @@ import random
 import re
 import threading
 import time
+import uuid
 from urllib.parse import quote
 
 import requests
@@ -156,6 +159,16 @@ def proxy_public(settings):
 
 
 MAX_ROTASI_IP = 3   # auto IP rotations per task before macet
+MAX_ROTASI_IP_HARI = 10  # auto rotations per account per day
+PENDING_MAX_ATTEMPT = 5  # macet retries per claimed task, then park
+PENDING_MAX_COOLDOWN = 10
+CLAIMED_TTL = 7200       # claimed/pending expiry (2 jam)
+BLOCKED_TASK_TTL = 86400  # parked task id stays unclaimable 24 jam
+PLEASE_WAIT_BASE = 3600  # PleaseWait cooldown 1 jam, eskalasi cap 6 jam
+PLEASE_WAIT_MAX = 6 * 3600
+RECHECK_ATTEMPT_GUARD = 3600  # one auto-recheck attempt per hour max
+IMPORT_MAX_BYTES = 5 * 1024 * 1024
+IMPORT_MAX_ACCOUNTS = 500
 
 # Errors where the exit IP is the problem, not the account: IG
 # throttling (429) or the proxy connection itself dying. Retry the
@@ -164,20 +177,40 @@ MAX_ROTASI_IP = 3   # auto IP rotations per task before macet
 _ROTASI_IP = re.compile(
     r"ClientThrottledError|RateLimitError|Too Many Requests|\b429\b"
     r"|ClientConnectionError|ConnectionError|SSLError|SSL Error"
-    r"|transport failed|ConnectTimeout|ReadTimeout|timed out",
+    r"|transport failed|ConnectTimeout|ReadTimeout|timed out"
+    r"|ProxyError|proxy (?:error|connection|connect|tunnel|auth)"
+    r"|407 Proxy|tunnel connection failed|SOCKS\w*Error"
+    r"|curl: \(7\)|curl: \(28\)|curl: \(35\)|curl: \(56\)",
     re.IGNORECASE)
 _JANGAN_ROTASI = re.compile(
     r"FeedbackRequired|AccountSuspended|ChallengeRequired"
-    r"|LoginRequired|PleaseWaitFewMinutes|feedback_required"
+    r"|LoginRequired|ClientLoginRequired|PleaseWaitFewMinutes"
+    r"|feedback_required|temporarily blocked"
     r"|challenge_required|checkpoint|account_disabled"
-    r"|ditangguhkan|dinonaktifkan", re.IGNORECASE)
+    r"|ditangguhkan|dinonaktifkan|pr\.social", re.IGNORECASE)
 
 
 def perlu_ganti_ip(info):
-    """True when an IG error should auto-rotate the proxy IP."""
+    """True when an IG error should auto-rotate the proxy IP.
+    Callers must only pass errors from the IG/proxy leg; pr.social
+    errors never rotate (also denied by name here as a backstop)."""
     teks = str(info or "")
     return bool(_ROTASI_IP.search(teks)
                 and not _JANGAN_ROTASI.search(teks))
+
+
+_PLEASE_WAIT = re.compile(r"PleaseWaitFewMinutes|please wait"
+                          r"|wait a few minutes", re.IGNORECASE)
+_LOGIN_REQUIRED = re.compile(
+    r"\b(?:Client)?LoginRequired\b|login_required", re.IGNORECASE)
+
+
+def is_please_wait(info):
+    return bool(_PLEASE_WAIT.search(str(info or "")))
+
+
+def is_login_required(info):
+    return bool(_LOGIN_REQUIRED.search(str(info or "")))
 
 
 # Checkpoint/suspended accounts (Egi, 24 Des): rest a full hour,
@@ -185,21 +218,39 @@ def perlu_ganti_ip(info):
 # another hour. Never hammer (AccountSuspended used to fall into
 # macet and retry every 60s).
 CHECKPOINT_RECHECK = 3600
-CEK_SESI_INTERVAL = 180  # pre-claim IG health check throttle
+CEK_SESI_INTERVAL = 1800  # health check 30 mnt; aksi IG sendiri
+# yang jadi sinyal utama di antara cek (laporan 25 Des #15)
 _CHECKPOINT = re.compile(
     r"AccountSuspended|ChallengeRequired|challenge_required"
     r"|checkpoint|account_disabled|disabled_account"
     r"|suspended_account|user_suspended"
     r"|account.{0,30}suspend|suspend.{0,30}account"
     r"|account.{0,30}disabled|disabled.{0,30}account"
-    r"|your account has been"
-    r"|akun.{0,30}(ditangguhkan|dinonaktifkan|diblokir|suspend)"
+    r"|akun.{0,30}(ditangguhkan|dinonaktifkan|suspend)"
     r"|(ditangguhkan|dinonaktifkan).{0,30}akun",
     re.IGNORECASE)
 
 
+# Explicit suspend signals that win even inside a feedback text.
+_CHECKPOINT_EKSPLISIT = re.compile(
+    r"AccountSuspended|ChallengeRequired|challenge_required"
+    r"|checkpoint|account_disabled|disabled_account"
+    r"|suspended_account|user_suspended"
+    r"|account.{0,30}(?:suspend|disabled)"
+    r"|(?:suspend|disabled).{0,30}account"
+    r"|akun.{0,30}(?:ditangguhkan|dinonaktifkan|suspend)"
+    r"|(?:ditangguhkan|dinonaktifkan).{0,30}akun", re.IGNORECASE)
+
+
 def is_checkpoint(info):
-    return bool(_CHECKPOINT.search(str(info or "")))
+    """Suspend/checkpoint only. FeedbackRequired wording such as
+    'Your account has been temporarily blocked' is Feedback, not
+    Suspend, unless a separate explicit suspend signal is present
+    (exception type wins over message phrasing)."""
+    teks = str(info or "")
+    if is_feedback(teks):
+        return bool(_CHECKPOINT_EKSPLISIT.search(teks))
+    return bool(_CHECKPOINT.search(teks))
 
 
 # FeedbackRequired (instagrapi best practices, Egi 24 Des): inspect
@@ -257,8 +308,8 @@ def feedback_cooldown(count, message=""):
 
 # ---------- auto-WD (pure helpers, unit-tested) ----------
 # Proven live: POST /api/wallet/withdraw {amount, method:
-# "usdt_bep20", wallet_address, key:""} with door/token/kd cookies.
-# key empty is accepted (idempotency marker, not a secret).
+# "usdt_bep20", wallet_address, key} with door/token/kd cookies.
+# key = unique idempotency key from the persisted WD intent.
 WD_MIN = 0.10
 WD_ERROR_COOLDOWN = 3600   # auto-WD retry delay after an error
 _WALLET_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -302,7 +353,8 @@ def wd_public(settings):
 
 WD_LOG_MAX = 500          # catatan withdraw log yang disimpan
 WD_LOG_DEDUPE = 3600      # skip sama per akun tidak dicatat ulang <1 jam
-WD_LOG_STATUS = ("submitted", "repeated", "error", "skipped")
+WD_LOG_STATUS = ("submitted", "repeated", "error", "skipped",
+                 "unknown")
 
 
 def wd_log_record(account, status, amount=0, withdrawal_id="",
@@ -496,6 +548,19 @@ def parse_cookie(teks):
     return cookies
 
 
+def strip_proxy_settings(obj):
+    """Deep-copy settings without any proxy entry: an imported
+    session/backup must never smuggle its own proxy (credentials
+    included) past the panel proxy setting, especially while the
+    panel proxy is OFF (v2 re-review)."""
+    if isinstance(obj, dict):
+        return {k: strip_proxy_settings(v) for k, v in obj.items()
+                if str(k).lower() != "proxy"}
+    if isinstance(obj, list):
+        return [strip_proxy_settings(v) for v in obj]
+    return obj
+
+
 def parse_session_json(teks):
     """Validate an instagrapi session JSON (Termux/Android import).
 
@@ -535,7 +600,7 @@ def parse_session_json(teks):
         "auth_token": str(auth.get("auth_token") or ""),
         "mid": str(cookies.get("mid") or root.get("mid") or ""),
         "username": str(username).strip().lstrip("@"),
-        "settings": root,
+        "settings": strip_proxy_settings(root),
         "device": device,
     }
 
@@ -572,21 +637,25 @@ def merge_tasks(follow_rows, like_rows):
 
 
 _LIKE_FIELDS = ("target", "url", "link", "media_url", "post_url", "href")
+_LIKE_CODE_FIELDS = ("shortcode", "media_code", "code")
 _LIKE_URL = re.compile(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
 _LIKE_NUMERIC = re.compile(r"^\d{10,}$")
 _LIKE_CODE = re.compile(r"^[A-Za-z0-9_-]{5,30}$")
 
 
 def _like_candidates(row, depth=0):
+    """(field, value) pairs; field matters: a bare shortcode is
+    only trusted from an explicit shortcode/media_code/code
+    field, never from target (a username looks the same)."""
     out = []
     if not isinstance(row, dict) or depth > 1:
         return out
-    for f in _LIKE_FIELDS:
+    for f in _LIKE_FIELDS + _LIKE_CODE_FIELDS:
         v = row.get(f)
         if isinstance(v, str) and v.strip():
-            out.append(v.strip())
-        elif isinstance(v, (int, float)):
-            out.append(str(int(v)))
+            out.append((f, v.strip()))
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            out.append((f, str(int(v))))
     for v in row.values():
         if isinstance(v, dict):
             out += _like_candidates(v, depth + 1)
@@ -594,17 +663,16 @@ def _like_candidates(row, depth=0):
 
 
 def parse_like_target(row):
-    """Post URL / numeric media id / shortcode, or None. A bare
-    username is not accepted unless it looks like a shortcode."""
+    """Post URL / numeric media id / explicit shortcode field,
+    or None. A bare target value is NEVER a shortcode: usernames
+    (sevatattoo, user_123, abc-def) match the same shape and
+    liking a username-as-shortcode hits random media."""
     cands = _like_candidates(row)
-    for c in cands:
+    for _f, c in cands:
         if _LIKE_URL.search(c) or _LIKE_NUMERIC.match(c):
             return c
-    for c in cands:
-        if "://" in c or "/" in c or not _LIKE_CODE.match(c):
-            continue
-        if any(ch.isdigit() for ch in c) or "-" in c or "_" in c \
-                or len(c) >= 8:
+    for f, c in cands:
+        if f in _LIKE_CODE_FIELDS and _LIKE_CODE.match(c):
             return c
     return None
 
@@ -671,27 +739,337 @@ def format_status(accounts, settings, running, now=None):
             f"{jeda} {bal_s} -> {rt.get('target', '-')}")
         if rt.get("info") and rt.get("status") in (
                 "macet", "STOP", "SESI MATI", "ERROR", "dimatikan",
-                "FEEDBACK", "SUSPEND"):
+                "FEEDBACK", "SUSPEND", "COOLDOWN"):
             lines.append(f"  ! {rt['info'][:160]}")
     if not accounts:
         lines.append("(belum ada akun, /tambah buat mulai)")
     return "\n".join(lines)
 
 
+# ---------- schema validation (import + state load) ----------
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+_STR_FIELDS = ("sessionid", "csrftoken", "auth_token", "mid",
+               "cookie_door", "cookie_token", "cookie_kd",
+               "pr_username", "checkpoint_info", "feedback_info",
+               "feedback_message", "feedback_action", "wd_last_id",
+               "please_wait_info")
+_NUM_FIELDS = ("balance", "balance_time", "approved", "review",
+               "wd_last_time", "wd_last_amount", "wd_error_time",
+               "checkpoint_since", "checkpoint_recheck_at",
+               "feedback_since", "feedback_until", "feedback_count",
+               "please_wait_until", "please_wait_count",
+               "recheck_attempt_at", "proxy_rotasi_count")
+
+
+def _num(v, default=0):
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return default
+    return n if math.isfinite(n) else default
+
+
+def _valid_pending(v):
+    """Persisted pending task, or None. Only the shape the worker
+    itself writes is accepted back."""
+    if not isinstance(v, dict):
+        return None
+    row, action = v.get("row"), v.get("action")
+    if not isinstance(row, dict) or action not in ("follow", "like"):
+        return None
+    if row.get("id") in (None, ""):
+        return None
+    try:
+        json.dumps(row)
+    except (TypeError, ValueError):
+        return None
+    return {"row": copy.deepcopy(row), "action": action,
+            "target": str(v.get("target") or "")[:500],
+            "attempt": max(0, int(_num(v.get("attempt")))),
+            "cooldown_attempt": max(
+                0, int(_num(v.get("cooldown_attempt")))),
+            "claimed_at": _num(v.get("claimed_at")),
+            "next_retry_at": _num(v.get("next_retry_at"))}
+
+
+def _valid_id_map(v, cap=1000):
+    out = {}
+    if isinstance(v, dict):
+        for k, val in list(v.items())[:cap]:
+            if isinstance(val, dict):
+                out[str(k)[:80]] = {
+                    "claimed_at": _num(val.get("claimed_at")),
+                    "target": str(val.get("target") or "")[:500],
+                    "action": val.get("action")
+                    if val.get("action") in ("follow", "like") else "",
+                    "attempt": max(0, int(_num(val.get("attempt"))))}
+            else:
+                out[str(k)[:80]] = _num(val)
+    return out
+
+
+def _valid_wd_intent(v):
+    if not isinstance(v, dict) or not v.get("key"):
+        return None
+    amount = _num(v.get("amount"))
+    if amount < WD_MIN:
+        return None
+    return {"key": str(v["key"])[:80], "amount": round(amount, 2),
+            "wallet_masked": str(v.get("wallet_masked") or "")[:20],
+            "created_at": _num(v.get("created_at")),
+            "status": v.get("status")
+            if v.get("status") in ("pending", "unknown") else "unknown"}
+
+
+def _validate_import_row(row):
+    """Strict schema for one imported account row. Raises
+    ValueError; caller validates ALL rows before touching state
+    (atomic import)."""
+    if not isinstance(row, dict):
+        raise ValueError("baris akun bukan object")
+    nama = row.get("nama") or row.get("username") or ""
+    if not isinstance(nama, str) or not _USERNAME_RE.match(nama.strip()):
+        raise ValueError(f"username tidak valid: {str(nama)[:40]!r}")
+    for k in _STR_FIELDS + ("cookieDoor", "cookieToken", "cookieKd",
+                            "prUsername", "authToken"):
+        if k == "wd_last_id":
+            # pr.social withdrawalId is numeric; our own export
+            # used to carry it as a number. Accept int/str (and
+            # integral float), normalize_account coerces to str.
+            v = row.get(k)
+            if v is not None and (isinstance(v, bool) or not (
+                    isinstance(v, (str, int))
+                    or (isinstance(v, float) and v.is_integer()))):
+                raise ValueError("field wd_last_id harus teks/angka")
+            if isinstance(v, str) and len(v) > 20000:
+                raise ValueError("field wd_last_id terlalu panjang")
+            continue
+        if k in row and row[k] is not None \
+                and not isinstance(row[k], str):
+            raise ValueError(f"field {k} harus teks")
+        if isinstance(row.get(k), str) and len(row[k]) > 20000:
+            raise ValueError(f"field {k} terlalu panjang")
+    for k in ("settings", "device"):
+        if k in row and row[k] is not None \
+                and not isinstance(row[k], dict):
+            raise ValueError(f"field {k} harus object")
+    if isinstance(row.get("settings"), dict) and \
+            len(json.dumps(row["settings"])) > 200000:
+        raise ValueError("settings akun terlalu besar")
+    if "pySettings" in row and row["pySettings"] is not None \
+            and not isinstance(row["pySettings"], str):
+        raise ValueError("pySettings harus teks")
+    for k in ("queue", "claimed", "history"):
+        if k in row and row[k] is not None:
+            if not isinstance(row[k], list) or len(row[k]) > 10000:
+                raise ValueError(f"field {k} harus list wajar")
+            if any(not isinstance(x, (int, float, str))
+                   or isinstance(x, bool) for x in row[k]):
+                raise ValueError(f"isi {k} tidak valid")
+    for k in ("queue_ts", "claimed_meta", "blocked_tasks"):
+        if k in row and row[k] is not None \
+                and not isinstance(row[k], dict):
+            raise ValueError(f"field {k} harus object")
+    for k in _NUM_FIELDS + ("account_id", "accountId", "proxy_salt",
+                            "proxySalt"):
+        if k in row and row[k] is not None and \
+                (isinstance(row[k], bool)
+                 or not isinstance(row[k], (int, float))):
+            raise ValueError(f"field {k} harus angka")
+    for k in ("enabled", "sesi_mati", "sesiMati", "wd_armed",
+              "feedback_probe_ok"):
+        if k in row and row[k] is not None \
+                and not isinstance(row[k], bool):
+            raise ValueError(f"field {k} harus boolean")
+    if row.get("feedback_action") not in (None, "", "follow", "like"):
+        raise ValueError("feedback_action tidak valid")
+    return nama.strip()
+
+
+def _validate_settings_import(raw):
+    """Settings from an import file: known keys, sane types/ranges.
+    Sensitive proxy_pass/wd_wallet are NEVER taken from a file
+    (local values stay); returns dict to apply."""
+    out = {}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        raise ValueError("settings bukan object")
+    ranges = {"paralel": (1, 100), "max_jam": (1, 1000),
+              "max_hari": (1, 10000), "jeda_menit": (0, 1440),
+              "laporan_jam": (0, 168), "proxy_port": (1, 65535)}
+    for k, (lo, hi) in ranges.items():
+        if k in raw:
+            v = raw[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not lo <= v <= hi:
+                raise ValueError(f"setting {k} tidak valid")
+            out[k] = int(v)
+    for k in ("proxy_on", "wd_auto", "wd_auto_v2"):
+        if k in raw:
+            if not isinstance(raw[k], bool):
+                raise ValueError(f"setting {k} harus boolean")
+            out[k] = raw[k]
+    for k in ("proxy_host", "proxy_user"):
+        if k in raw:
+            if not isinstance(raw[k], str) or len(raw[k]) > 255:
+                raise ValueError(f"setting {k} tidak valid")
+            out[k] = raw[k]
+    # proxy_pass / wd_wallet sengaja diabaikan dari file import.
+    return out
+
+
 # ---------- store ----------
+def _atomic_write_json(path, obj):
+    """Write JSON atomically: unique tmp, 0600, fsync file +
+    directory, os.replace. State holds sessionid/cookies/proxy
+    password, so it must never sit world-readable or half-written."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if directory not in ("/", "/tmp", os.path.expanduser("~")):
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}." \
+          f"{uuid.uuid4().hex[:8]}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _quarantine(path):
+    """Move a corrupt state file aside (0600) instead of letting
+    the next save overwrite the only copy of the accounts."""
+    tujuan = f"{path}.corrupt-{int(time.time())}"
+    try:
+        os.replace(path, tujuan)
+        os.chmod(tujuan, 0o600)
+        return tujuan
+    except OSError:
+        return ""
+
+
+class AccountList(list):
+    """Accounts list that stops a live worker before its account
+    is removed/replaced, whichever caller does the removal
+    (dashboard/bot call store.accounts.remove directly)."""
+
+    def __init__(self, store, items=()):
+        super().__init__(items)
+        self._store = store
+
+    def _guarded_remove(self, accounts, do_remove):
+        """One replace/delete/import mutex per account + stop
+        worker first; deleting block released ONLY with the
+        ownership token _stop_workers_for issued. Timeout:
+        nothing removed, block stays with the watcher."""
+        engine = getattr(self._store, "_engine", None)
+        names = [a.get("nama", "") for a in accounts
+                 if isinstance(a, dict) and a.get("nama")]
+        if engine is None or not names:
+            return do_remove()
+        with engine._replace_locks_for(names):
+            tokens = engine._stop_workers_for(names)
+            try:
+                return do_remove()
+            finally:
+                for nama, token in tokens.items():
+                    engine._forget_account(nama, token)
+
+    def remove(self, a):
+        self._guarded_remove([a], lambda: super(AccountList, self).remove(a))
+
+    def pop(self, i=-1):
+        a = self[i]
+        return self._guarded_remove(
+            [a], lambda: super(AccountList, self).pop(i))
+
+    def clear(self):
+        self._guarded_remove(
+            list(self), lambda: super(AccountList, self).clear())
+
+    def __delitem__(self, i):
+        korban = self[i]
+        self._guarded_remove(
+            korban if isinstance(korban, list) else [korban],
+            lambda: super(AccountList, self).__delitem__(i))
+
+    def append(self, a):
+        nama = (a.get("nama") or "").lower()
+        if nama and any((x.get("nama") or "").lower() == nama
+                        for x in self):
+            raise ValueError(f"akun {a.get('nama')} sudah ada")
+        super().append(a)
+
+    def extend(self, items):
+        items = list(items)
+        ada = {(x.get("nama") or "").lower() for x in self}
+        for a in items:
+            nama = (a.get("nama") or "").lower()
+            if nama and nama in ada:
+                raise ValueError(f"akun {a.get('nama')} sudah ada")
+            ada.add(nama)
+        super().extend(items)
+
+
 class Store:
     def __init__(self, path):
         self.path = path
         self.lock = threading.RLock()
-        self.data = {"settings": dict(DEFAULT_SETTINGS), "accounts": []}
-        if os.path.exists(path):
-            try:
-                with open(path) as f:
-                    loaded = json.load(f)
-                self.data["settings"].update(loaded.get("settings") or {})
-                self.data["accounts"] = loaded.get("accounts") or []
-            except Exception:
-                pass
+        self._engine = None      # set by Engine; stop-before-delete
+        self.load_error = ""
+        self.data = {"settings": dict(DEFAULT_SETTINGS),
+                     "accounts": AccountList(self)}
+        loaded = self._load_state(path)
+        if loaded is not None:
+            settings = loaded.get("settings") or {}
+            if isinstance(settings, dict):
+                for k, v in settings.items():
+                    if k in DEFAULT_SETTINGS:
+                        self.data["settings"][k] = v
+                try:
+                    bersih = _validate_settings_import(settings)
+                    self.data["settings"].update(bersih)
+                except ValueError:
+                    for k in ("paralel", "max_jam", "max_hari",
+                              "jeda_menit", "laporan_jam",
+                              "proxy_port"):
+                        v = self.data["settings"].get(k)
+                        if isinstance(v, bool) or not isinstance(
+                                v, (int, float)):
+                            self.data["settings"][k] = \
+                                DEFAULT_SETTINGS[k]
+                for k in ("proxy_pass", "wd_wallet", "proxy_host",
+                          "proxy_user"):
+                    if not isinstance(self.data["settings"].get(k),
+                                      str):
+                        self.data["settings"][k] = ""
+                self.data["settings"]["was_running"] = bool(
+                    settings.get("was_running"))
+            accounts = loaded.get("accounts") or []
+            if isinstance(accounts, list):
+                bersih = []
+                for row in accounts:
+                    if isinstance(row, dict) and row.get("nama"):
+                        bersih.append(self._migrate_account(row))
+                self.data["accounts"] = AccountList(self, bersih)
         if not self.data["settings"].get("wd_auto_v2"):
             # Wallet now comes from the pr.social API per account,
             # so Auto WD defaults ON even on existing installs.
@@ -705,18 +1083,105 @@ class Store:
         if os.path.exists(self.wd_log_path):
             try:
                 with open(self.wd_log_path) as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list):
-                    self.wd_log = [r for r in loaded
-                                   if isinstance(r, dict)][-WD_LOG_MAX:]
+                    loaded_log = json.load(f)
+                if not isinstance(loaded_log, list):
+                    raise ValueError("wd-log bukan list")
+                self.wd_log = [r for r in loaded_log
+                               if isinstance(r, dict)][-WD_LOG_MAX:]
             except Exception:
-                pass
+                _quarantine(self.wd_log_path)
+                self.wd_log = []
         for a in self.data["accounts"]:
             a.setdefault("enabled", True)
             a["proxy_salt"] = _salt(a.get("proxy_salt"))
-            a["_rt"] = {"status": "antri" if a["enabled"] else "dimatikan",
+            a["_rt"] = {"status": self._initial_status(a),
                         "target": "-", "info": "",
-                        "jeda_sampai": 0, "macet_count": 0}
+                        "jeda_sampai": self._park_until(a),
+                        "macet_count": 0}
+
+    @staticmethod
+    def _park_until(a):
+        return max(_num(a.get("checkpoint_recheck_at")),
+                   _num(a.get("feedback_until")),
+                   _num(a.get("please_wait_until")))
+
+    @classmethod
+    def _initial_status(cls, a):
+        # Parked state is persistent: after a restart the account
+        # is still Feedback/Suspend/cooldown, never plain "antri".
+        if a.get("sesi_mati"):
+            return "SESI MATI"
+        if a.get("checkpoint_recheck_at"):
+            return "SUSPEND"
+        if a.get("feedback_until"):
+            return "FEEDBACK"
+        if a.get("please_wait_until"):
+            return "COOLDOWN"
+        return "antri" if a.get("enabled", True) else "dimatikan"
+
+    def _migrate_account(self, row):
+        """Fill defaults / coerce types for a loaded account while
+        keeping unknown keys. Parked states are exclusive: keep
+        only the one that ends latest (suspend wins ties)."""
+        try:
+            template = normalize_account(row)
+        except Exception:
+            template = normalize_account({"nama": row.get("nama")})
+        a = dict(template)
+        for k, v in row.items():
+            if k not in template and not k.startswith("_"):
+                a[k] = v
+        park = [(a.get("checkpoint_recheck_at") or 0, 3, "checkpoint"),
+                (a.get("feedback_until") or 0, 2, "feedback"),
+                (a.get("please_wait_until") or 0, 1, "please")]
+        park = [x for x in park if x[0]]
+        if len(park) > 1:
+            menang = max(park)[2]
+            if menang != "checkpoint":
+                a["checkpoint_info"] = ""
+                a["checkpoint_since"] = 0
+                a["checkpoint_recheck_at"] = 0
+            if menang != "feedback":
+                a["feedback_info"] = a["feedback_message"] = ""
+                a["feedback_action"] = ""
+                a["feedback_since"] = a["feedback_until"] = 0
+                a["feedback_count"] = 0
+                a["feedback_probe_ok"] = False
+            if menang != "please":
+                a["please_wait_until"] = 0
+                a["please_wait_count"] = 0
+                a["please_wait_info"] = ""
+        return a
+
+    def _load_state(self, path):
+        """Load accounts.json; on corruption quarantine it and
+        fall back to the last valid backup instead of starting
+        empty and overwriting the only copy on the next save."""
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path) as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict) or not isinstance(
+                    loaded.get("accounts", []), list) or not isinstance(
+                    loaded.get("settings", {}), dict):
+                raise ValueError("struktur state tidak dikenal")
+            return loaded
+        except Exception as e:
+            tujuan = _quarantine(path)
+            self.load_error = (f"state korup ({type(e).__name__}), "
+                               f"diquarantine ke {tujuan or '?'}")
+            backup = path + ".bak"
+            if os.path.exists(backup):
+                try:
+                    with open(backup) as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        self.load_error += "; pulih dari backup"
+                        return loaded
+                except Exception:
+                    pass
+            return None
 
     @property
     def settings(self):
@@ -733,16 +1198,33 @@ class Store:
         return None
 
     def save(self):
-        with self.lock:
-            clean = {"settings": self.settings,
-                     "accounts": [{k: v for k, v in a.items()
-                                   if not k.startswith("_")}
-                                  for a in self.accounts]}
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(clean, f)
-            os.replace(tmp, self.path)
+        # Snapshot deep-copied under the lock so json.dump never
+        # reads a structure a worker is mutating; retry briefly
+        # if a mutation outside the lock races the copy.
+        for _ in range(5):
+            try:
+                with self.lock:
+                    clean = copy.deepcopy({
+                        "settings": self.settings,
+                        "accounts": [
+                            {k: v for k, v in a.items()
+                             if not k.startswith("_")}
+                            for a in self.accounts]})
+                break
+            except RuntimeError:
+                time.sleep(0.01)
+        else:
+            # Snapshot gagal terus: ABORT save, file lama + .bak
+            # dipertahankan apa adanya. Menulis accounts kosong
+            # di sini akan menghapus semua akun/sesi.
+            raise RuntimeError(
+                "save dibatalkan: snapshot state gagal, "
+                "file lama dipertahankan")
+        _atomic_write_json(self.path, clean)
+        try:
+            _atomic_write_json(self.path + ".bak", clean)
+        except OSError:
+            pass    # backup gagal tidak boleh menggagalkan save
 
     def record_wd(self, account, status, amount=0, withdrawal_id="",
                   wallet="", message="", code="", now=None):
@@ -764,12 +1246,8 @@ class Store:
             self.wd_log.append(rec)
             del self.wd_log[:-WD_LOG_MAX]
             try:
-                os.makedirs(os.path.dirname(self.wd_log_path),
-                            exist_ok=True)
-                tmp = self.wd_log_path + ".tmp"
-                with open(tmp, "w") as f:
-                    json.dump(self.wd_log, f)
-                os.replace(tmp, self.wd_log_path)
+                _atomic_write_json(self.wd_log_path,
+                                   copy.deepcopy(self.wd_log))
             except Exception:
                 pass    # log gagal tulis tidak boleh ganggu WD
         return rec
@@ -801,51 +1279,117 @@ class Store:
             return json.dumps({
                 "app": "Panel Tugas", "backupVersion": 1,
                 "exportedAt": int(time.time() * 1000),
-                "settings": settings,
-                "accounts": [{k: v for k, v in a.items()
-                              if not k.startswith("_")}
-                             for a in self.accounts],
+                "settings": copy.deepcopy(settings),
+                "accounts": strip_proxy_settings(copy.deepcopy([
+                    {k: v for k, v in a.items()
+                     if not k.startswith("_")}
+                    for a in self.accounts])),
             }, indent=2)
 
     def import_json(self, text):
+        """Atomic import: validate the whole file first, stop
+        workers of replaced accounts and wait for them to exit,
+        only then swap state. Any failure leaves state untouched.
+        Sensitive settings (proxy_pass/wd_wallet) are never taken
+        from the file."""
+        if not isinstance(text, str) or \
+                len(text.encode()) > IMPORT_MAX_BYTES:
+            raise ValueError("file import terlalu besar / bukan teks")
         root = json.loads(text.strip())
-        rows = root.get("accounts") if isinstance(root, dict) else root
+        if isinstance(root, dict):
+            if root.get("backupVersion") not in (None, 1):
+                raise ValueError("versi backup tidak dikenal")
+            rows = root.get("accounts")
+            settings_baru = _validate_settings_import(
+                root.get("settings"))
+        else:
+            rows, settings_baru = root, {}
         if not isinstance(rows, list):
             raise ValueError("format file tidak dikenal")
-        baru = ganti = 0
+        if len(rows) > IMPORT_MAX_ACCOUNTS:
+            raise ValueError("terlalu banyak akun di file import")
+        # Validasi + normalisasi SEMUA dulu (atomik).
+        siap, terlihat = [], set()
+        for row in rows:
+            nama = _validate_import_row(row)
+            if nama.lower() in terlihat:
+                raise ValueError(f"username dobel di file: {nama}")
+            terlihat.add(nama.lower())
+            a = normalize_account(row)
+            a["nama"] = nama
+            a["_rt"] = {"status": self._initial_status(a),
+                        "target": "-", "info": "",
+                        "jeda_sampai": self._park_until(a),
+                        "macet_count": 0}
+            siap.append(a)
+        # Canonical stored names: file may differ only in
+        # capitalisation; worker/deleting keys are canonical.
+        diganti = [self.find(a["nama"])["nama"] for a in siap
+                   if self.find(a["nama"]) is not None]
+        engine = self._engine
+        baru = len(siap) - len(diganti)
+        if engine is not None and diganti:
+            # Mutex replace/delete/import per akun + stop worker.
+            # Raises on timeout/busy: import batal, state tidak
+            # berubah, blokir deleting milik watcher/token.
+            with engine._replace_locks_for(diganti):
+                tokens = engine._stop_workers_for(diganti)
+                try:
+                    return self._import_swap(
+                        siap, terlihat, settings_baru, baru,
+                        len(diganti))
+                finally:
+                    for nama, token in tokens.items():
+                        engine._forget_account(nama, token)
+        return self._import_swap(siap, terlihat, settings_baru,
+                                 baru, len(diganti))
+
+    def _import_swap(self, siap, terlihat, settings_baru, baru,
+                     ganti):
         with self.lock:
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                a = normalize_account(row)
-                if not a["nama"]:
-                    continue
-                lama = self.find(a["nama"])
-                if lama:
-                    self.accounts.remove(lama)
-                    ganti += 1
-                else:
-                    baru += 1
-                a["_rt"] = {"status": "antri", "target": "-", "info": "",
-                            "jeda_sampai": 0, "macet_count": 0}
-                self.accounts.append(a)
-            if isinstance(root, dict) and isinstance(
-                    root.get("settings"), dict):
-                for k in DEFAULT_SETTINGS:
-                    if k in root["settings"]:
-                        # Export strips proxy_pass/wd_wallet; an
-                        # empty/missing one on import keeps the
-                        # saved value.
-                        if k in ("proxy_pass", "wd_wallet") \
-                                and not root["settings"][k]:
-                            continue
-                        self.settings[k] = root["settings"][k]
-            self.save()
+            lama_accounts = self.data["accounts"]
+            lama_settings = dict(self.settings)
+            hasil = [a for a in lama_accounts
+                     if a["nama"].lower() not in terlihat]
+            hasil.extend(siap)
+            self.data["accounts"] = AccountList(self, hasil)
+            self.settings.update(settings_baru)
+            try:
+                self.save()
+            except BaseException:
+                self.data["accounts"] = lama_accounts
+                self.settings.clear()
+                self.settings.update(lama_settings)
+                # Deleting block released by caller with its
+                # ownership token (finally), never token-less.
+                raise
         return baru, ganti
 
-
 def normalize_account(row):
-    """Accept VPS format and Android-app export format."""
+    """Accept VPS format and Android-app export format.
+    Types are coerced defensively so a malformed state/import row
+    cannot crash the worker later."""
+    if not isinstance(row, dict):
+        row = {}
+    def _s(v):
+        return v if isinstance(v, str) else ("" if v is None
+                                             else str(v))
+    row = dict(row)
+    # wd_last_id: numeric withdrawalId from pr.social / old export
+    # normalizes to its plain string form (4242 / 4242.0 -> "4242").
+    _wd_id = row.get("wd_last_id")
+    if isinstance(_wd_id, float) and _wd_id.is_integer():
+        row["wd_last_id"] = str(int(_wd_id))
+    elif isinstance(_wd_id, bool) or _wd_id is None:
+        row["wd_last_id"] = ""
+    for _k in _STR_FIELDS + ("nama", "username", "cookieDoor",
+                             "cookieToken", "cookieKd", "prUsername",
+                             "authToken"):
+        if _k in row and row[_k] is not None:
+            row[_k] = _s(row[_k])
+    for _k in ("settings", "device"):
+        if not isinstance(row.get(_k), dict):
+            row[_k] = {}
     a = {
         "nama": row.get("nama") or row.get("username") or "",
         "sessionid": row.get("sessionid") or "",
@@ -860,15 +1404,38 @@ def normalize_account(row):
         "cookie_kd": row.get("cookie_kd") or row.get("cookieKd") or "",
         "pr_username": row.get("pr_username") or row.get("prUsername") or "",
         "account_id": row.get("account_id") or row.get("accountId") or 0,
-        "queue": row.get("queue") or [],
-        "queue_ts": row.get("queue_ts") or {},
-        "claimed": row.get("claimed") or [],
+        "queue": [x for x in (row.get("queue") or [])
+                  if isinstance(x, (int, float, str))
+                  and not isinstance(x, bool)]
+        if isinstance(row.get("queue"), list) else [],
+        "queue_ts": {str(k): _num(v) for k, v in
+                     (row.get("queue_ts") or {}).items()}
+        if isinstance(row.get("queue_ts"), dict) else {},
+        "claimed": [x for x in (row.get("claimed") or [])
+                    if isinstance(x, (int, float, str))
+                    and not isinstance(x, bool)]
+        if isinstance(row.get("claimed"), list) else [],
+        "claimed_meta": _valid_id_map(row.get("claimed_meta")),
+        "blocked_tasks": {k: _num(v) for k, v in
+                          _valid_id_map(
+                              row.get("blocked_tasks")).items()
+                          if not isinstance(v, dict)},
+        # Claimed-but-unfinished task, persisted so Jalankan
+        # Ulang / GANTI IP / restart finish it before any new
+        # claim instead of losing it with the old worker.
+        "pending_task": _valid_pending(row.get("pending_task")),
         "history": [t / 1000 if t > 10_000_000_000 else t
-                    for t in (row.get("history") or [])],
-        "balance": row.get("balance", -1),
-        "balance_time": row.get("balance_time") or 0,
-        "approved": row.get("approved", -1),
-        "review": row.get("review", -1),
+                    for t in (row.get("history") or [])
+                    if isinstance(t, (int, float))
+                    and not isinstance(t, bool)]
+        if isinstance(row.get("history"), list) else [],
+        "balance": _num(row.get("balance"), -1)
+        if row.get("balance") is not None else -1,
+        "balance_time": _num(row.get("balance_time")),
+        "approved": _num(row.get("approved"), -1)
+        if row.get("approved") is not None else -1,
+        "review": _num(row.get("review"), -1)
+        if row.get("review") is not None else -1,
         "sesi_mati": bool(row.get("sesi_mati") or row.get("sesiMati")),
         # Per-account on/off. Missing (old data/Android export) = on.
         "enabled": row.get("enabled", True) is not False,
@@ -878,37 +1445,67 @@ def normalize_account(row):
                              or row.get("proxySalt")),
         # Last WD submit (double-submit/cooldown guard). Persisted
         # + exported; holds no wallet address.
-        "wd_last_time": row.get("wd_last_time") or 0,
+        "wd_last_time": _num(row.get("wd_last_time")),
         "wd_last_id": row.get("wd_last_id") or "",
-        "wd_last_amount": row.get("wd_last_amount") or 0,
-        "wd_error_time": row.get("wd_error_time") or 0,
+        "wd_last_amount": _num(row.get("wd_last_amount")),
+        "wd_error_time": _num(row.get("wd_error_time")),
+        # Intent WD tersimpan SEBELUM POST + idempotency key unik;
+        # timeout ambigu -> status unknown, bukan submit ulang buta.
+        "wd_intent": _valid_wd_intent(row.get("wd_intent")),
         # Rearm guard: after a submit, no new auto-WD until the
         # balance is seen back at/below $0.10 (it drops after WD),
         # so a rebuilt balance withdraws immediately, no 6h wait.
         "wd_armed": row.get("wd_armed", True) is not False,
         # Checkpoint rest: hourly auto-recheck schedule.
         "checkpoint_info": row.get("checkpoint_info") or "",
-        "checkpoint_since": row.get("checkpoint_since") or 0,
+        "checkpoint_since": _num(row.get("checkpoint_since")),
         "checkpoint_recheck_at":
-            row.get("checkpoint_recheck_at") or 0,
+            _num(row.get("checkpoint_recheck_at")),
+        "recheck_attempt_at": _num(row.get("recheck_attempt_at")),
         # FeedbackRequired freeze (separate Feedback tab):
         # since/until epoch, offending action, repeat count.
         "feedback_info": row.get("feedback_info") or "",
         "feedback_message": row.get("feedback_message") or "",
         "feedback_action": row.get("feedback_action") or "",
-        "feedback_since": row.get("feedback_since") or 0,
-        "feedback_until": row.get("feedback_until") or 0,
-        "feedback_count": int(row.get("feedback_count") or 0),
+        "feedback_since": _num(row.get("feedback_since")),
+        "feedback_until": _num(row.get("feedback_until")),
+        "feedback_count": max(0, int(_num(
+            row.get("feedback_count")))),
+        # Aksi lain sukses saat recheck feedback = probe lolos,
+        # tapi catatan feedback hanya bersih sesudah aksi yang
+        # kena feedback itu sendiri sukses (per-action).
+        "feedback_probe_ok": bool(row.get("feedback_probe_ok")),
+        # PleaseWaitFewMinutes: cooldown eskalasi 1-6 jam +
+        # recheck otomatis, bukan STOP permanen.
+        "please_wait_info": row.get("please_wait_info") or "",
+        "please_wait_until": _num(row.get("please_wait_until")),
+        "please_wait_count": max(0, int(_num(
+            row.get("please_wait_count")))),
+        # Batas rotasi proxy otomatis per hari.
+        "proxy_rotasi_day": str(row.get("proxy_rotasi_day") or ""),
+        "proxy_rotasi_count": max(0, int(_num(
+            row.get("proxy_rotasi_count")))),
     }
-    if not a["settings"] and row.get("pySettings"):
+    a["settings"] = strip_proxy_settings(a["settings"])
+    if not a["settings"] and isinstance(row.get("pySettings"), str) \
+            and row.get("pySettings"):
         try:
-            a["settings"] = json.loads(row["pySettings"])
+            parsed = json.loads(row["pySettings"])
+            if isinstance(parsed, dict):
+                a["settings"] = strip_proxy_settings(parsed)
         except Exception:
             pass
     if a["settings"] and not a["sessionid"]:
-        auth = a["settings"].get("authorization_data") or {}
-        a["sessionid"] = auth.get("sessionid") or ""
+        auth = a["settings"].get("authorization_data")
+        auth = auth if isinstance(auth, dict) else {}
+        a["sessionid"] = str(auth.get("sessionid") or "")
         a["ds_user_id"] = str(auth.get("ds_user_id") or a["ds_user_id"])
+    try:
+        a["account_id"] = int(a["account_id"] or 0)
+    except (TypeError, ValueError):
+        a["account_id"] = 0
+    if a["feedback_action"] not in ("", "follow", "like"):
+        a["feedback_action"] = ""
     if not a["device"]:
         a["device"] = ig.new_device()
     return a
@@ -916,6 +1513,15 @@ def normalize_account(row):
 
 # ---------- engine ----------
 class Engine:
+    @property
+    def deleting(self):
+        # Lazy so partially-constructed engines stay safe.
+        return self.__dict__.setdefault("_deleting_set", set())
+
+    @deleting.setter
+    def deleting(self, value):
+        self.__dict__["_deleting_set"] = value
+
     def __init__(self, store, notify):
         self.store = store
         self.notify = notify          # callable(text) -> admin telegram
@@ -927,6 +1533,16 @@ class Engine:
         self.wd_locks = {}       # nama -> Lock around WD submit
         self.stop_akun = {}      # nama -> Event, per-account stop
         self.restart_akun = set()  # nama pending GANTI IP restart
+        self.deleting = set()    # nama being deleted/replaced
+        self._deleting_tokens = {}   # nama -> ownership token
+        self._replace_locks = {}     # nama -> Lock (one replace)
+        self._cek_lock = threading.Lock()  # satu CEK global saja
+        store._engine = self     # stop worker before delete/import
+        # Resume once after a process restart if it was running;
+        # consumed by the first recheck scan, never a standing
+        # auto-restart after a deliberate stop/finish.
+        self._perlu_resume = bool(
+            store.settings.get("was_running"))
         self.task_inflight = {}  # tid -> nama, anti rebutan antar akun
         self.penuh_cache = {}    # nama -> {tid: expiry} SLOTS_TAKEN
         self.submit_last = {}    # nama -> monotonic last submit slot
@@ -942,8 +1558,23 @@ class Engine:
         threading.Thread(target=self._checkpoint_loop,
                          daemon=True).start()
 
+    def _clear_park(self, a, keep=""):
+        """Exclusive parked states: AKTIF/FEEDBACK/SUSPEND/
+        COOLDOWN/SESI_MATI never overlap (no account in two tabs)."""
+        if keep != "checkpoint":
+            a["checkpoint_info"] = ""
+            a["checkpoint_since"] = 0
+            a["checkpoint_recheck_at"] = 0
+        if keep != "feedback":
+            self._bersihkan_feedback(a)
+        if keep != "please":
+            a["please_wait_info"] = ""
+            a["please_wait_until"] = 0
+            a["please_wait_count"] = 0
+
     def _tandai_checkpoint(self, a, info):
         """Park a checkpoint/suspended account for 1 hour."""
+        self._clear_park(a, keep="checkpoint")
         a["checkpoint_info"] = str(info or "")[:300]
         a["checkpoint_since"] = time.time()
         a["checkpoint_recheck_at"] = time.time() + CHECKPOINT_RECHECK
@@ -966,6 +1597,8 @@ class Engine:
         stop repeating the action, cooldown, offending action
         disabled). Moves to Feedback tab until recheck succeeds."""
         now = time.time() if now is None else now
+        self._clear_park(a, keep="feedback")
+        a["feedback_probe_ok"] = False
         a["feedback_count"] = int(a.get("feedback_count") or 0) + 1
         pesan = str(message or info or "")[:500]
         tunggu, pasti = feedback_cooldown(a["feedback_count"], pesan)
@@ -997,29 +1630,69 @@ class Engine:
         a["feedback_since"] = 0
         a["feedback_until"] = 0
         a["feedback_count"] = 0
+        a["feedback_probe_ok"] = False
+
+    def _tandai_please_wait(self, a, info, now=None):
+        """PleaseWaitFewMinutes: cooldown 1 jam eskalasi cap 6 jam
+        + recheck otomatis (bukan STOP permanen)."""
+        now = time.time() if now is None else now
+        count = int(a.get("please_wait_count") or 0) + 1
+        tunggu = min(PLEASE_WAIT_MAX,
+                     PLEASE_WAIT_BASE * 2 ** (count - 1))
+        self._clear_park(a, keep="please")
+        a["please_wait_count"] = count
+        a["please_wait_info"] = str(info or "")[:300]
+        a["please_wait_until"] = now + tunggu
+        a["_rt"].update(
+            status="COOLDOWN", target="-",
+            info=(str(info or "")[:200]
+                  + f" | please wait: istirahat {tunggu // 3600} jam, "
+                    "recheck otomatis"),
+            jeda_sampai=a["please_wait_until"])
+        self.store.save()
+        self.notify(
+            f"[{a['nama']}] PleaseWaitFewMinutes, istirahat "
+            f"{tunggu // 3600} jam, recheck otomatis sesudahnya: "
+            f"{str(info or '')[:160]}")
+
+    def _tandai_sesi_mati(self, a, info=""):
+        self._clear_park(a)
+        a["sesi_mati"] = True
+        a["_rt"].update(
+            status="SESI MATI", target="-", jeda_sampai=0,
+            info=(str(info or "")[:160]
+                  + " | session IG mati (LoginRequired), "
+                    "login ulang /tambah").strip(" |"))
+        self.store.save()
+        self.notify(f"[{a['nama']}] SESI MATI, login ulang "
+                    f"pakai /tambah")
+
+    def _recheck_eligible(self, a, due, now):
+        """Eligibility from the persistent parked timestamp, not
+        runtime status (after restart _rt is rebuilt; a macet
+        recheck must still be retried, at most once per guard)."""
+        return bool(
+            due and due <= now
+            and a.get("enabled", True)
+            and a["nama"] not in self.aktif
+            and a["nama"] not in self.deleting
+            and account_state(a) == "LENGKAP"
+            and now - _num(a.get("recheck_attempt_at"))
+            >= RECHECK_ATTEMPT_GUARD)
 
     def _recheck_feedback_once(self, now=None):
         """Start at most one due feedback account (stagger).
-        The worker's first task is the recheck attempt: success
-        clears feedback (back to Akun), FeedbackRequired again
-        freezes escalating. feedback_until is kept (in the past)
-        until success/freeze so the account stays in Feedback
-        tab while the attempt runs."""
+        The parked record stays until the offending action itself
+        succeeds; a macet attempt keeps it parked for the guard."""
         now = time.time() if now is None else now
         if not self.running:
             return []
         for a in list(self.store.accounts):
-            if not a.get("enabled", True):
+            if not self._recheck_eligible(
+                    a, a.get("feedback_until") or 0, now):
                 continue
-            if a["nama"] in self.aktif:
-                continue
-            if account_state(a) != "LENGKAP":
-                continue
-            due = a.get("feedback_until") or 0
-            if not due or due > now:
-                continue
-            if a["_rt"].get("status") not in ("FEEDBACK", "STOP"):
-                continue
+            a["recheck_attempt_at"] = now
+            self.store.save()
             self.notify(
                 f"[{a['nama']}] recheck feedback otomatis "
                 f"(1x percobaan, aksi {a.get('feedback_action') or '-'} "
@@ -1030,41 +1703,67 @@ class Engine:
 
     def _recheck_checkpoint_once(self, now=None):
         """Start at most one due checkpoint account (stagger, no
-        burst). Returns list of names started."""
+        burst). Returns list of names started. The checkpoint
+        record is NOT cleared here or by start_account: only a
+        successful IG write action clears it."""
         now = time.time() if now is None else now
         if not self.running:
             return []
         for a in list(self.store.accounts):
-            if not a.get("enabled", True):
+            if not self._recheck_eligible(
+                    a, a.get("checkpoint_recheck_at") or 0, now):
                 continue
-            if a["nama"] in self.aktif:
-                continue
-            if account_state(a) != "LENGKAP":
-                continue
-            due = a.get("checkpoint_recheck_at") or 0
-            if not due or due > now:
-                continue
-            if a["_rt"].get("status") not in ("SUSPEND", "STOP",
-                                               "macet"):
-                continue
-            # Keep checkpoint record (due in past) during the
-            # attempt so account stays in Suspend tab; success
-            # clears it, still-suspended re-parks +1 jam.
+            a["recheck_attempt_at"] = now
+            self.store.save()
             self.notify(
                 f"[{a['nama']}] recheck suspend otomatis "
                 f"(1x percobaan)")
-            self.start_account(a["nama"])
+            self.start_account(a["nama"], _recheck=True)
             return [a["nama"]]
         return []
+
+    def _recheck_please_wait_once(self, now=None):
+        now = time.time() if now is None else now
+        if not self.running:
+            return []
+        for a in list(self.store.accounts):
+            if not self._recheck_eligible(
+                    a, a.get("please_wait_until") or 0, now):
+                continue
+            a["recheck_attempt_at"] = now
+            self.store.save()
+            self.notify(f"[{a['nama']}] recheck please-wait "
+                        "otomatis (1x percobaan)")
+            self.start_account(a["nama"], _recheck=True)
+            return [a["nama"]]
+        return []
+
+    def _ada_recheck_terjadwal(self):
+        """Any enabled account still parked (due or future): the
+        engine must stay 'running' so the recheck can fire."""
+        return any(
+            a.get("enabled", True)
+            and account_state(a) == "LENGKAP"
+            and (a.get("checkpoint_recheck_at")
+                 or a.get("feedback_until")
+                 or a.get("please_wait_until"))
+            for a in self.store.accounts)
 
     def _checkpoint_loop(self):
         while True:
             time.sleep(30)
             try:
-                # One staggered recheck per scan across both
-                # checkpoint and feedback rests: no burst.
-                if not self._recheck_checkpoint_once():
-                    self._recheck_feedback_once()
+                if getattr(self, "_perlu_resume", False):
+                    self._perlu_resume = False
+                    if not self.running and self.store.settings.get(
+                            "was_running"):
+                        # Restart with only parked accounts: resume
+                        # so their recheck is not stranded forever.
+                        self.start()
+                # One staggered recheck per scan across all rests.
+                if not self._recheck_checkpoint_once() and \
+                        not self._recheck_feedback_once():
+                    self._recheck_please_wait_once()
             except Exception:
                 pass
 
@@ -1227,9 +1926,13 @@ class Engine:
         s = self.store.settings
         if not s.get("wd_auto"):
             return None
+        if a["nama"] in self.deleting:
+            return None
         if wd_amount(a.get("balance")) is None:
-            if not a.get("wd_armed", True):
-                a["wd_armed"] = True    # balance dropped: rearm
+            if not a.get("wd_armed", True) or a.get("wd_intent"):
+                # Balance dropped: intent reconciled, rearm.
+                a["wd_armed"] = True
+                a["wd_intent"] = None
                 self.store.save()
             return None
         return self._withdraw(a)
@@ -1245,9 +1948,11 @@ class Engine:
                 if not s.get("wd_auto"):
                     continue
                 for a in list(self.store.accounts):
-                    if account_state(a) != "LENGKAP":
+                    if account_state(a) != "LENGKAP" \
+                            or a["nama"] in self.deleting:
                         continue
-                    if wd_amount(a.get("balance")):
+                    if wd_amount(a.get("balance")) \
+                            or a.get("wd_intent"):
                         self._withdraw(a)
                     elif time.time() - (a.get("balance_time") or 0) \
                             > 900:
@@ -1265,7 +1970,8 @@ class Engine:
         def run():
             hasil = [self._withdraw(a)
                      for a in list(self.store.accounts)
-                     if account_state(a) == "LENGKAP"]
+                     if account_state(a) == "LENGKAP"
+                     and a["nama"] not in self.deleting]
             terkirim = sum(1 for h in hasil if h["status"] == "ok")
             if terkirim:
                 self.notify(f"Auto WD: {terkirim} akun terkirim.")
@@ -1279,8 +1985,9 @@ class Engine:
         hasil = self._withdraw_coba(a)
         status = {"ok": "repeated" if hasil.get("repeated")
                   else "submitted",
-                  "skip": "skipped"}.get(hasil.get("status"),
-                                         "error")
+                  "skip": "skipped",
+                  "unknown": "unknown"}.get(hasil.get("status"),
+                                             "error")
         self.store.record_wd(
             a["nama"], status, hasil.get("amount") or 0,
             hasil.get("withdrawal_id") or "",
@@ -1292,6 +1999,10 @@ class Engine:
         s = self.store.settings
         override = clean_wallet(s.get("wd_wallet"))
         nama = a["nama"]
+        if nama in self.deleting:
+            return {"status": "skip", "amount": 0, "message":
+                    f"[{nama}] WD dilewati: akun lagi dihapus/"
+                    "diganti."}
         if not s.get("wd_auto"):
             return {"status": "skip", "amount": 0,
                     "message": f"[{nama}] Auto WD mati."}
@@ -1351,37 +2062,97 @@ class Engine:
                 self.notify(msg)
                 return {"status": "skip", "amount": 0,
                         "message": msg}
+            intent = _valid_wd_intent(a.get("wd_intent"))
+            if intent and bal < intent["amount"]:
+                # Balance fell below the intent amount: the money
+                # left (or partly did) -> intent reconciled.
+                a["wd_intent"] = None
+                a["wd_armed"] = True
+                intent = None
+                self.store.save()
             amount = wd_amount(bal)
             if amount is None:
                 a["wd_armed"] = True
+                a["wd_intent"] = None
                 self.store.save()
                 return {"status": "skip", "amount": 0, "message":
                         f"[{nama}] WD dilewati: balance "
                         f"${bal:.4f} belum lewat $0.10."}
-            if not a.get("wd_armed", True):
+            if intent:
+                # Ambiguous earlier POST (crash/timeout): never
+                # submit again, not even the same key -- server
+                # dedupe of `key` is UNPROVEN (v2 re-review), so a
+                # same-key retry could double-withdraw. Only
+                # balance reconciliation above (balance fell below
+                # the intent amount) clears an unknown intent.
+                if intent["wallet_masked"] and \
+                        intent["wallet_masked"] != mask_wallet(wallet):
+                    return {"status": "unknown",
+                            "amount": intent["amount"],
+                            "code": "WD_UNKNOWN",
+                            "wallet_masked": intent["wallet_masked"],
+                            "message":
+                            f"[{nama}] WD status unknown dan wallet "
+                            "berubah; tidak submit baru, cek riwayat "
+                            "WD pr.social dulu."}
+                return {"status": "unknown",
+                        "amount": intent["amount"],
+                        "code": "WD_UNKNOWN",
+                        "wallet_masked": mask_wallet(wallet),
+                        "message":
+                        f"[{nama}] WD status unknown (POST "
+                        "sebelumnya ambigu), TIDAK submit ulang "
+                        "(dedupe key server belum terbukti). "
+                        "Intent bersih sendiri kalau balance "
+                        "turun di bawah jumlahnya; cek riwayat "
+                        "WD pr.social kalau balance tidak turun."}
+            elif not a.get("wd_armed", True):
                 # Submitted already and balance never dropped back:
                 # do not submit twice for the same money.
                 return {"status": "skip", "amount": 0, "message":
                         f"[{nama}] WD dilewati: sudah submit, "
                         "nunggu balance turun dulu."}
+            else:
+                # Persist intent + unique idempotency key BEFORE
+                # the POST, so a crash/timeout after the server
+                # accepted it cannot look like "never submitted".
+                intent = {"key": uuid.uuid4().hex, "amount": amount,
+                          "wallet_masked": mask_wallet(wallet),
+                          "created_at": time.time(),
+                          "status": "pending"}
+                a["wd_intent"] = intent
+                a["wd_armed"] = False
+                self.store.save()
             try:
                 r = self._post(a, "/api/wallet/withdraw", {
                     "amount": amount, "method": "usdt_bep20",
-                    "wallet_address": wallet, "key": "",
+                    "wallet_address": wallet,
+                    "key": intent["key"],
                 }, referer="/wallet")
             except Exception as e:
-                msg = (f"[{nama}] WD gagal kirim: "
-                       f"{type(e).__name__}: {str(e)[:120]}")
+                # Ambiguous: server may have accepted it. Mark
+                # unknown; balance reconciliation only, no retry.
+                intent["status"] = "unknown"
+                a["wd_intent"] = intent
+                a["wd_armed"] = False
                 a["wd_error_time"] = time.time()
                 self.store.save()
+                msg = (f"[{nama}] WD status unknown: POST ambigu "
+                       f"({type(e).__name__}: {str(e)[:100]}), "
+                       "tidak submit ulang (dedupe key belum "
+                       "terbukti); rekonsiliasi balance saja.")
                 self.notify(msg)
-                return {"status": "error", "amount": amount,
-                        "message": msg,
-                        "code": type(e).__name__,
+                return {"status": "unknown", "amount": amount,
+                        "message": msg, "code": "WD_UNKNOWN",
                         "wallet_masked": mask_wallet(wallet)}
             if r.get("ok"):
+                a["wd_intent"] = None
                 a["wd_last_time"] = time.time()
-                a["wd_last_id"] = r.get("withdrawalId") or ""
+                _wid = r.get("withdrawalId")
+                a["wd_last_id"] = (str(int(_wid))
+                                   if isinstance(_wid, float)
+                                   and _wid.is_integer()
+                                   else str(_wid) if _wid else "")
                 a["wd_last_amount"] = r.get("amount") or amount
                 a["wd_error_time"] = 0
                 a["wd_armed"] = False
@@ -1416,6 +2187,10 @@ class Engine:
                     a["balance_time"] = time.time()
                 except (TypeError, ValueError):
                     pass
+            # Definitive rejection: intent is resolved, a later
+            # attempt (after cooldown) may create a fresh intent.
+            a["wd_intent"] = None
+            a["wd_armed"] = True
             a["wd_error_time"] = time.time()
             self.store.save()
             msg = f"[{nama}] WD ditolak: {code}"
@@ -1428,7 +2203,25 @@ class Engine:
         finally:
             lock.release()
 
-    def pasang_cookie(self, a, teks):
+    def pasang_cookie(self, a, teks, _guarded=False):
+        # Ganti cookie tidak boleh balapan worker lama: stop +
+        # tunggu worker keluar dulu (kecuali caller sudah pegang
+        # replace_guard), lalu swap di bawah exec-lock akun.
+        if not _guarded:
+            if self._canonical(a["nama"]) in self.deleting:
+                return "GAGAL akun lagi dihapus/diganti"
+            t = self.threads.get(a["nama"])
+            if t is not None and t.is_alive():
+                try:
+                    with self.replace_guard(a["nama"]):
+                        return self.pasang_cookie(a, teks,
+                                                   _guarded=True)
+                except TimeoutError as e:
+                    return f"GAGAL {e}"
+        with self._exec_lock(a["nama"]):
+            return self._pasang_cookie_locked(a, teks)
+
+    def _pasang_cookie_locked(self, a, teks):
         cookies = parse_cookie(teks)
         kd, token = cookies.get("kd", ""), cookies.get("token", "")
         if not kd or not token:
@@ -1458,6 +2251,7 @@ class Engine:
         """True when this worker must stop: global stop (generation
         moved on), per-account stop, or account switched off."""
         return (gen != self.generation
+                or a["nama"] in self.deleting
                 or self._stop_event(a["nama"]).is_set()
                 or not a.get("enabled", True))
 
@@ -1495,6 +2289,97 @@ class Engine:
             return True
         return self._sleep(tunggu, a, gen)
 
+    # ---- pending / claimed bookkeeping (persisted) ----
+    def _prune_claimed(self, a, now=None):
+        """Expire claimed ids older than CLAIMED_TTL so a stuck
+        task cannot lock other accounts forever. Legacy claimed
+        ids without meta get stamped now (one TTL of grace)."""
+        now = time.time() if now is None else now
+        meta = a.setdefault("claimed_meta", {})
+        if not isinstance(meta, dict):
+            meta = a["claimed_meta"] = {}
+        sisa = []
+        for tid in a.get("claimed") or []:
+            m = meta.get(str(tid))
+            if not isinstance(m, dict):
+                m = {"claimed_at": now, "target": "", "action": "",
+                     "attempt": 0}
+                meta[str(tid)] = m
+            if now - _num(m.get("claimed_at")) < CLAIMED_TTL:
+                sisa.append(tid)
+            else:
+                meta.pop(str(tid), None)
+        a["claimed"] = sisa
+        blocked = a.setdefault("blocked_tasks", {})
+        if isinstance(blocked, dict):
+            a["blocked_tasks"] = {
+                k: v for k, v in blocked.items() if _num(v) > now}
+        pending = _valid_pending(a.get("pending_task"))
+        if pending and pending["action"] == "like" and \
+                parse_like_target(pending["row"]) is None:
+            # Pending lama target username/invalid: parkir
+            # permanen, jangan dihidupkan lagi tiap restart.
+            self._clear_pending(a, pending["row"].get("id"),
+                                block=True)
+            pending = None
+        if pending and pending["claimed_at"] and \
+                now - pending["claimed_at"] >= CLAIMED_TTL:
+            pending = None
+        a["pending_task"] = pending
+        return pending
+
+    def _set_pending(self, a, tugas, target, attempt=0,
+                     cooldown_attempt=0, next_retry_at=0):
+        row = tugas["row"]
+        lama = _valid_pending(a.get("pending_task")) or {}
+        claimed_at = lama.get("claimed_at") or time.time()
+        a["pending_task"] = {
+            "row": copy.deepcopy(row), "action": tugas["action"],
+            "target": str(target or "")[:500],
+            "attempt": int(attempt),
+            "cooldown_attempt": int(cooldown_attempt),
+            "claimed_at": claimed_at,
+            "next_retry_at": _num(next_retry_at)}
+        meta = a.setdefault("claimed_meta", {})
+        if row.get("id") is not None:
+            meta[str(row["id"])] = {
+                "claimed_at": claimed_at,
+                "target": str(target or "")[:500],
+                "action": tugas["action"], "attempt": int(attempt)}
+        self.store.save()
+        return a["pending_task"]
+
+    def _clear_pending(self, a, tid=None, block=False):
+        pending = _valid_pending(a.get("pending_task"))
+        if tid is None and pending:
+            tid = pending["row"].get("id")
+        if pending is None or pending["row"].get("id") == tid:
+            a["pending_task"] = None
+        if tid is not None:
+            if tid in (a.get("claimed") or []):
+                a["claimed"].remove(tid)
+            (a.get("claimed_meta") or {}).pop(str(tid), None)
+            if block:
+                a.setdefault("blocked_tasks", {})[str(tid)] = \
+                    time.time() + BLOCKED_TASK_TTL
+
+    def _block_tasks(self, a, tids):
+        """Parkir id tugas permanen (TTL blocked) + persist.
+        Return jumlah id baru yang diblokir."""
+        blocked = a.setdefault("blocked_tasks", {})
+        if not isinstance(blocked, dict):
+            blocked = a["blocked_tasks"] = {}
+        now = time.time(); baru = 0
+        for tid in tids:
+            if tid is None:
+                continue
+            if _num(blocked.get(str(tid))) <= now:
+                blocked[str(tid)] = now + BLOCKED_TASK_TTL
+                baru += 1
+        if baru:
+            self.store.save()
+        return baru
+
     def _ambil_rows(self, a, action, page=1):
         r = self._get(a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
                          f"&net=instagram&action={action}")
@@ -1508,7 +2393,13 @@ class Engine:
         same top-reward page and raced the same ids; losers looped
         start->penuh forever, follow never executed, Q stuck."""
         now = time.time()
+        self._prune_claimed(a, now)
         larang = set(a.get("queue") or [])
+        larang |= {self._id_asli(k) for k, exp in
+                   (a.get("blocked_tasks") or {}).items()
+                   if _num(exp) > now}
+        if a.get("pending_task"):
+            larang.add(a["pending_task"]["row"].get("id"))
         with self.lock:
             larang |= {tid for tid, nama in self.task_inflight.items()
                        if nama != a["nama"]}
@@ -1516,9 +2407,23 @@ class Engine:
             larang |= {tid for tid, exp in cache.items() if exp > now}
         for lain in self.store.accounts:
             if lain["nama"] != a["nama"]:
+                self._prune_claimed(lain, now)
                 larang |= set(lain.get("queue") or [])
                 larang |= set(lain.get("claimed") or [])
+                larang |= {self._id_asli(k) for k, exp in
+                           (lain.get("blocked_tasks") or {}).items()
+                           if _num(exp) > now}
+                if lain.get("pending_task"):
+                    larang.add(
+                        lain["pending_task"]["row"].get("id"))
         return larang
+
+    @staticmethod
+    def _id_asli(k):
+        try:
+            return int(k)
+        except (TypeError, ValueError):
+            return k
 
     def _ambil_tugas(self, a):
         """Claimable tasks: left > 500 only (Egi, 24 Des), minus
@@ -1527,14 +2432,21 @@ class Engine:
         caller rests (nunggu) instead of claiming penuh tasks."""
         # Suspend/feedback resting: never even fetch/claim tasks.
         if (a.get("checkpoint_recheck_at") or 0) > time.time() \
-                or (a.get("feedback_until") or 0) > time.time():
+                or (a.get("feedback_until") or 0) > time.time() \
+                or (a.get("please_wait_until") or 0) > time.time() \
+                or a["nama"] in self.deleting:
             return []
         follow, like, gagal = [], [], None
         # Feedback recheck: offending action stays disabled for
         # the first attempt (best practices); only if no other
         # action task exists does the caller fall back below.
+        # Offending action stays disabled until another action
+        # proves the account alive (probe); then it may be tried
+        # as the real per-action recheck.
         terlarang_aksi = (a.get("feedback_action")
-                          if a.get("feedback_until") else "")
+                          if a.get("feedback_until")
+                          and not a.get("feedback_probe_ok") else "")
+        terlihat = set()
         for page in range(1, MAX_TASK_PAGE + 1):
             baru = 0
             for action, acc in (("follow", follow), ("like", like)):
@@ -1542,15 +2454,32 @@ class Engine:
                     continue
                 try:
                     rows = self._ambil_rows(a, action, page)
-                    baru += len(rows)
+                    for row in rows:
+                        rid = row.get("id") if isinstance(
+                            row, dict) else None
+                        if rid is not None and rid not in terlihat:
+                            terlihat.add(rid)
+                            baru += 1
                     acc.extend(rows)
                 except Exception as e:
                     gagal = gagal or e
             merged = merge_tasks(follow, like)
+            # Like target invalid (username lama) yang BARU datang:
+            # blokir id-nya persisten + saring di sini. Tanpa ini
+            # worker menganggapnya progres, daftar diambil lagi
+            # tanpa jeda 60s = busy loop API (review v4 Yus Jas).
+            invalid = [t["row"].get("id") for t in merged
+                       if t["action"] == "like"
+                       and parse_like_target(t["row"]) is None]
+            if invalid:
+                self._block_tasks(a, invalid)
             larang = self._tugas_terlarang(a)
             bersih = [t for t in merged
                       if t["row"].get("id") not in larang
-                      and left_ok(t["row"])]
+                      and left_ok(t["row"])
+                      and not (t["action"] == "like"
+                               and parse_like_target(t["row"])
+                               is None)]
             if len(bersih) >= 5 or page == MAX_TASK_PAGE \
                     or baru == 0:
                 if not bersih and terlarang_aksi:
@@ -1588,6 +2517,11 @@ class Engine:
         follow, Q/progress stayed 0, 3 follows in a row.)"""
         row, tid = tugas["row"], tugas["row"].get("id")
         executed = False
+        fase = "pr"      # "ig" only around the IG action itself
+        if gen is not None and self._berhenti(a, gen):
+            return "berhenti", False
+        if a["nama"] in self.deleting:
+            return "berhenti", False
         # Parked while a task was pending: do NOT claim (/start)
         # or follow. Berhenti total sampai recheck/manual.
         if (a.get("checkpoint_recheck_at") or 0) > time.time():
@@ -1598,6 +2532,10 @@ class Engine:
             a["_rt"]["info"] = (a.get("feedback_message")
                                 or "FeedbackRequired")
             return "stop", False
+        if (a.get("please_wait_until") or 0) > time.time():
+            a["_rt"]["info"] = (a.get("please_wait_info")
+                                or "PleaseWaitFewMinutes")
+            return "please_wait", False
         with self.lock:
             pemilik = self.task_inflight.get(tid)
             if pemilik and pemilik != a["nama"]:
@@ -1616,7 +2554,15 @@ class Engine:
                 self.store.save()
             if not self._pace_submit(a, gen):
                 a["_rt"]["info"] = "berhenti saat jeda submit 5s"
-                return "macet", False
+                return "berhenti", False
+            # Stop/park check tepat sebelum claim /start.
+            if gen is not None and self._berhenti(a, gen):
+                return "berhenti", False
+            if (a.get("checkpoint_recheck_at") or 0) > time.time() \
+                    or (a.get("feedback_until") or 0) > time.time() \
+                    or (a.get("please_wait_until") or 0) \
+                    > time.time():
+                return "suspend", False
             r = self._post(a, f"/api/tasks/{tid}/start",
                            {"social_account_id": soc_id})
             self.notify(f"[{a['nama']}] start tugas {tid} "
@@ -1660,12 +2606,28 @@ class Engine:
                         kode or json.dumps(r)[:200])
                     return "macet", False
             a["_rt"]["cooldown_count"] = 0
-            if tid not in a.setdefault("claimed", []):
-                a["claimed"].append(tid)
-                self.store.save()
+            with self.store.lock:
+                if tid not in a.setdefault("claimed", []):
+                    a["claimed"].append(tid)
+                meta = a.setdefault("claimed_meta", {})
+                if str(tid) not in meta:
+                    meta[str(tid)] = {
+                        "claimed_at": time.time(), "target": target,
+                        "action": tugas["action"], "attempt": 0}
+            self.store.save()
+            # Stop/park check tepat sebelum aksi tulis IG.
+            if gen is not None and self._berhenti(a, gen):
+                return "berhenti", False
+            if (a.get("checkpoint_recheck_at") or 0) > time.time() \
+                    or (a.get("feedback_until") or 0) > time.time() \
+                    or (a.get("please_wait_until") or 0) \
+                    > time.time():
+                return "suspend", False
+            fase = "ig"
             with self._exec_lock(a["nama"]):
                 fr = ig.do_action(tugas["action"], target, a,
                                   proxy=self.proxy_url_for(a))
+            fase = "pr"
             if fr.get("settings"):
                 a["settings"] = fr["settings"]
                 a["sessionid"] = fr.get("sessionid") or a["sessionid"]
@@ -1679,6 +2641,16 @@ class Engine:
                 # FeedbackRequired/challenge stay STOP/rest.
                 gabungan = (str(fr.get("info") or "") + " "
                             + str(fr.get("feedback_message") or ""))
+                # Exception type wins: FeedbackRequired is never
+                # Suspend just because ig.py said "suspend" from
+                # the "temporarily blocked" wording.
+                if is_feedback(gabungan) and \
+                        not is_checkpoint(gabungan):
+                    return "stop", False
+                if is_login_required(gabungan):
+                    return "sesi_mati", False
+                if is_please_wait(gabungan):
+                    return "please_wait", False
                 if fr.get("status") == "suspend" \
                         or is_checkpoint(gabungan):
                     return "suspend", False
@@ -1711,24 +2683,40 @@ class Engine:
             return "queued", True
         except Exception as e:
             a["_rt"]["info"] = f"{type(e).__name__}: {e}"
-            if not executed and perlu_ganti_ip(a["_rt"]["info"]):
+            # Rotasi IP hanya error terbukti dari IG/proxy; error
+            # pr.social (/start, api-check, profile) tidak pernah.
+            if not executed and fase == "ig" and \
+                    perlu_ganti_ip(a["_rt"]["info"]):
                 return "ganti_ip", False
+            if not executed and is_login_required(a["_rt"]["info"]):
+                return "sesi_mati", False
+            if not executed and is_please_wait(a["_rt"]["info"]):
+                return "please_wait", False
             return "macet", executed
         finally:
             with self.lock:
                 if self.task_inflight.get(tid) == a["nama"]:
                     del self.task_inflight[tid]
 
+    def _rotasi_boleh(self, a):
+        hari = datetime.date.today().isoformat()
+        if a.get("proxy_rotasi_day") != hari:
+            a["proxy_rotasi_day"] = hari
+            a["proxy_rotasi_count"] = 0
+        return int(a.get("proxy_rotasi_count") or 0) \
+            < MAX_ROTASI_IP_HARI
+
     def _rotasi_ip_otomatis(self, a, gen, percobaan):
-        """429/koneksi gagal: bump this account's proxy salt (new
-        exit IP), log kejadian, wait 30-60s interruptibly, caller
-        retries the same claimed task. Proxy off: no salt, just
-        wait + retry. False = stop requested during the wait."""
+        """429/koneksi gagal IG: bump proxy salt (IP baru), tunggu
+        5-10 menit, caller retry tugas yang sama. Batas per tugas
+        + per hari. False = stop saat menunggu."""
         rt = a["_rt"]
         sebab = ("429" if re.search(r"429|Throttled|RateLimit|"
                                     r"Too Many", rt.get("info", ""),
                                     re.IGNORECASE)
                  else "koneksi gagal")
+        a["proxy_rotasi_count"] = int(
+            a.get("proxy_rotasi_count") or 0) + 1
         if self.proxy_url_for(a):
             a["proxy_salt"] = _salt(a.get("proxy_salt")) + 1
             self.store.save()
@@ -1739,14 +2727,16 @@ class Engine:
             pesan = (f"[{a['nama']}] {sebab}, proxy mati, retry "
                      f"tanpa ganti IP {percobaan}/{MAX_ROTASI_IP}")
         self.notify(pesan)
-        tunggu = 30 + self.rnd.randint(0, 30)
+        tunggu = 300 + self.rnd.randint(0, 300)
         rt.update(status="jeda", info=pesan.split("] ", 1)[-1],
                   jeda_sampai=time.time() + tunggu)
         return self._sleep(tunggu, a, gen)
 
     def _jalan(self, a, gen):
         rt = a["_rt"]
-        while not self.sem.acquire(timeout=0.5):
+        sem = self.sem     # local: release the object we acquired,
+        # even if a later start swapped self.sem for a new one
+        while not sem.acquire(timeout=0.5):
             if self._berhenti(a, gen):
                 rt.update(status=self._status_berhenti(a, gen),
                           jeda_sampai=0)
@@ -1754,7 +2744,7 @@ class Engine:
         try:
             self._jalan_isi(a, gen)
         finally:
-            self.sem.release()
+            sem.release()
 
     def _status_berhenti(self, a, gen):
         if a["nama"] in self.restart_akun:
@@ -1766,6 +2756,14 @@ class Engine:
 
     def _jalan_isi(self, a, gen):
         rt = a["_rt"]
+        if any(0 < _num(a.get(k)) <= time.time() for k in (
+                "checkpoint_recheck_at", "feedback_until",
+                "please_wait_until")):
+            # This run IS the recheck attempt (however it was
+            # started): stamp it so a macet exit cannot be
+            # retried by the recheck loop inside the guard.
+            a["recheck_attempt_at"] = time.time()
+            self.store.save()
         fb_due = a.get("feedback_until") or 0
         if fb_due > time.time():
             # Feedback freeze (e.g. after update): stay in the
@@ -1788,6 +2786,14 @@ class Engine:
                               "recheck otomatis"),
                       jeda_sampai=due)
             return
+        pw_due = a.get("please_wait_until") or 0
+        if pw_due > time.time():
+            rt.update(status="COOLDOWN", target="-",
+                      info=((a.get("please_wait_info") or "")
+                            + " | please wait: istirahat, "
+                              "recheck otomatis"),
+                      jeda_sampai=pw_due)
+            return
         if True:
             jeda = 5 + self.rnd.randint(0, 15)
             rt.update(status="jeda", jeda_sampai=time.time() + jeda)
@@ -1803,7 +2809,8 @@ class Engine:
                     a["settings"] = sesi["settings"]
                 if sesi.get("status") != "macet" \
                         or not perlu_ganti_ip(sesi.get("info")) \
-                        or percobaan >= MAX_ROTASI_IP:
+                        or percobaan >= MAX_ROTASI_IP \
+                        or not self._rotasi_boleh(a):
                     break
                 rt["info"] = sesi.get("info", "")
                 if not self._rotasi_ip_otomatis(a, gen, percobaan + 1):
@@ -1811,47 +2818,54 @@ class Engine:
                               jeda_sampai=0)
                     return
                 rt.update(status="login", jeda_sampai=0)
-            if sesi.get("status") == "suspend":
+            gabungan = (str(sesi.get("info") or "") + " "
+                        + str(sesi.get("feedback_message") or ""))
+            # Exception type wins over ig.py's suspend label and
+            # over message phrasing (FeedbackRequired first).
+            if is_feedback(gabungan) and not is_checkpoint(gabungan):
+                self._tandai_feedback(
+                    a, sesi.get("info", ""),
+                    message=sesi.get("feedback_message", ""))
+                return
+            if is_login_required(gabungan) or \
+                    sesi.get("status") == "mati":
+                self._tandai_sesi_mati(a, sesi.get("info", ""))
+                return
+            if is_please_wait(gabungan):
+                self._tandai_please_wait(a, sesi.get("info", ""))
+                return
+            if sesi.get("status") == "suspend" or \
+                    is_checkpoint(gabungan):
                 self._tandai_checkpoint(
                     a, sesi.get("info") or "AccountSuspended")
                 return
             if sesi.get("status") == "macet":
-                gabungan = (str(sesi.get("info") or "") + " "
-                            + str(sesi.get("feedback_message")
-                                  or ""))
-                if is_feedback(gabungan):
-                    self._tandai_feedback(
-                        a, sesi.get("info", ""),
-                        message=sesi.get("feedback_message", ""))
-                    return
-                if is_checkpoint(gabungan):
-                    self._tandai_checkpoint(a, sesi.get("info", ""))
-                    return
+                # Parked record (if any) stays: a macet recheck is
+                # not proof of recovery, retry after the guard.
                 rt.update(status="macet", info=sesi.get("info", ""))
                 self.notify(f"[{a['nama']}] cek sesi macet: "
                             f"{sesi.get('info', '')[:160]}")
                 return
             if sesi.get("status") != "aktif":
-                a["sesi_mati"] = True
-                rt.update(status="SESI MATI",
-                          info="session IG mati, login ulang /tambah")
-                self.store.save()
-                self.notify(f"[{a['nama']}] SESI MATI, login ulang "
-                            f"pakai /tambah")
+                self._tandai_sesi_mati(a, sesi.get("info", ""))
                 return
             a["sesi_mati"] = False
-            if a.get("checkpoint_recheck_at"):
-                # Recheck lolos: balik tab Akun sekarang, tidak
-                # menunggu tugas pertama sukses.
-                a["checkpoint_info"] = ""
-                a["checkpoint_since"] = 0
-                a["checkpoint_recheck_at"] = 0
-                self.notify(f"[{a['nama']}] suspend selesai, "
-                            "balik ke tab Akun dan jalan lagi")
+            # account_info sukses TIDAK menghapus catatan
+            # Suspend/Feedback/PleaseWait: hanya aksi tulis IG
+            # yang terverifikasi sukses yang membersihkannya.
             self.store.save()
             self.show_profile(a)
             s = self.store.settings
-            pending = None   # claimed task to finish before any new claim
+            # Persisted pending survives Jalankan Ulang/GANTI IP/
+            # restart: finish it before any new claim.
+            tersimpan = self._prune_claimed(a)
+            pending = ({"row": tersimpan["row"],
+                        "action": tersimpan["action"]}
+                       if tersimpan else None)
+            pending_attempt = tersimpan["attempt"] if tersimpan else 0
+            pending_cooldown = (tersimpan["cooldown_attempt"]
+                                if tersimpan else 0)
+            pending_next = tersimpan["next_retry_at"] if tersimpan else 0
             rotasi = 0       # auto IP rotations for the pending task
             cek_pertama = True
             cek_terakhir = time.time()
@@ -1872,24 +2886,27 @@ class Engine:
                     gab2 = (str(sesi2.get("info") or "") + " "
                             + str(sesi2.get("feedback_message")
                                   or ""))
-                    if sesi2.get("status") == "suspend" \
-                            or is_checkpoint(gab2):
-                        self._tandai_checkpoint(
-                            a, sesi2.get("info")
-                            or "AccountSuspended")
-                        return
-                    if is_feedback(gab2):
+                    if is_feedback(gab2) and \
+                            not is_checkpoint(gab2):
                         self._tandai_feedback(
                             a, sesi2.get("info", ""),
                             message=sesi2.get(
                                 "feedback_message", ""))
                         return
-                    if sesi2.get("status") == "mati":
-                        a["sesi_mati"] = True
-                        rt.update(
-                            status="SESI MATI",
-                            info="session IG mati, login ulang")
-                        self.store.save()
+                    if is_login_required(gab2) or \
+                            sesi2.get("status") == "mati":
+                        self._tandai_sesi_mati(
+                            a, sesi2.get("info", ""))
+                        return
+                    if is_please_wait(gab2):
+                        self._tandai_please_wait(
+                            a, sesi2.get("info", ""))
+                        return
+                    if sesi2.get("status") == "suspend" \
+                            or is_checkpoint(gab2):
+                        self._tandai_checkpoint(
+                            a, sesi2.get("info")
+                            or "AccountSuspended")
                         return
                     if sesi2.get("status") != "aktif":
                         # Network/429: jangan claim dulu.
@@ -1923,12 +2940,34 @@ class Engine:
                         if not self._sleep(min(30, sisa), a, gen):
                             break
                         continue
+                if pending and pending_next > time.time():
+                    sisa = pending_next - time.time()
+                    rt.update(status="macet",
+                              info="retry tugas pending sesudah "
+                                   f"backoff {int(sisa)}s",
+                              jeda_sampai=pending_next)
+                    if not self._sleep(min(30, sisa), a, gen):
+                        break
+                    continue
                 try:
                     # Claim ONE, execute ONE: a claimed-but-unfinished
                     # task is retried first; never claim the next
                     # task while one is still pending (live bug:
                     # 3 targets claimed, only the 3rd followed).
-                    tasks = [pending] if pending else self._ambil_tugas(a)
+                    if pending and a.get("feedback_until") and \
+                            a.get("feedback_action") == \
+                            pending["action"] and \
+                            not a.get("feedback_probe_ok"):
+                        # Pending is the offending action: probe
+                        # with another action first if one exists;
+                        # otherwise pending itself is the recheck.
+                        lain = [t for t in self._ambil_tugas(a)
+                                if t["action"] !=
+                                a.get("feedback_action")]
+                        tasks = lain[:1] if lain else [pending]
+                    else:
+                        tasks = [pending] if pending \
+                            else self._ambil_tugas(a)
                     if not tasks:
                         # Nothing with left > 500 on any page:
                         # rest a minute, don't claim penuh tasks.
@@ -1959,8 +2998,34 @@ class Engine:
                     if tugas["action"] == "like":
                         target = parse_like_target(row)
                         if target is None:
-                            rt["info"] = (f"like label={row.get('label')} "
-                                          f"target={row.get('target')}")
+                            # Target invalid (username lama):
+                            # jangan retry selamanya / macet
+                            # permanen. Parkir tugas + bersihkan
+                            # pending/claim, lanjut tugas lain.
+                            rt["info"] = (
+                                "like target tidak valid "
+                                f"label={row.get('label')} "
+                                f"target={row.get('target')}, "
+                                "tugas diparkir")
+                            # Pending maupun baru: id selalu
+                            # diblokir persisten, bukan cuma
+                            # pending (busy loop review v4).
+                            self._block_tasks(a, [row.get("id")])
+                            if pending and pending["row"].get(
+                                    "id") == row.get("id"):
+                                self._clear_pending(
+                                    a, row.get("id"), block=True)
+                                pending = None
+                                pending_attempt = 0
+                                pending_cooldown = 0
+                                pending_next = 0
+                                rotasi = 0
+                                self.store.save()
+                                self.notify(
+                                    f"[{a['nama']}] pending like "
+                                    f"{row.get('id')} target "
+                                    "invalid, diparkir permanen")
+                            progres = True
                             continue
                     else:
                         target = row.get("target") or ""
@@ -1971,7 +3036,13 @@ class Engine:
                     hasil, executed = self._kerjakan(a, tugas, target, gen)
                     if hasil == "penuh":
                         rt["status"] = "penuh"
+                        if pending and pending["row"].get("id") == \
+                                row.get("id"):
+                            self._clear_pending(a, row.get("id"))
+                            self.store.save()
                         pending = None
+                        pending_attempt = pending_cooldown = 0
+                        pending_next = 0
                         rotasi = 0
                         penuh_count += 1
                         with self.lock:
@@ -1997,40 +3068,129 @@ class Engine:
                         continue
                     if hasil == "cooldown":
                         pending = tugas
+                        pending_cooldown += 1
                         tunggu = rt.get("cooldown_wait") or \
                             s["jeda_menit"] * 60
-                        rt.update(status="cooldown",
-                                  jeda_sampai=time.time() + tunggu)
+                        if pending_cooldown >= PENDING_MAX_COOLDOWN:
+                            self._clear_pending(
+                                a, row.get("id"), block=True)
+                            pending = None
+                            pending_attempt = pending_cooldown = 0
+                            pending_next = 0
+                            rotasi = 0
+                            rt.update(
+                                status="macet",
+                                info="tugas diparkir: cooldown "
+                                     "pr.social berulang",
+                                jeda_sampai=time.time() + tunggu)
+                            self.store.save()
+                            self.notify(
+                                f"[{a['nama']}] tugas {row.get('id')} "
+                                "diparkir permanen (cooldown "
+                                "berulang), claim dibersihkan")
+                        else:
+                            pending_next = time.time() + tunggu
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown, pending_next)
+                            rt.update(status="cooldown",
+                                      jeda_sampai=pending_next)
                         progres = True   # no extra nunggu sleep
                         self._sleep(tunggu, a, gen)
                         break
-                    if hasil == "ganti_ip" and rotasi < MAX_ROTASI_IP:
-                        # 429/koneksi: IP baru otomatis, retry tugas
-                        # yang sama (pending), jangan claim baru.
+                    if hasil == "ganti_ip" and (
+                            a.get("checkpoint_recheck_at")
+                            or a.get("feedback_until")
+                            or a.get("please_wait_until")):
+                        hasil = "macet"   # recheck parkir: 1x saja
+                    if hasil == "ganti_ip" and rotasi < MAX_ROTASI_IP \
+                            and self._rotasi_boleh(a):
+                        # 429/koneksi IG: IP baru otomatis, retry
+                        # tugas yang sama (pending persisten).
                         rotasi += 1
                         pending = tugas
+                        pending_next = 0
+                        self._set_pending(
+                            a, tugas, target, pending_attempt,
+                            pending_cooldown)
                         progres = True
                         if not self._rotasi_ip_otomatis(a, gen, rotasi):
                             break
                         break
                     if hasil == "ganti_ip":
                         hasil = "macet"   # rotasi habis: macet biasa
-                    if hasil == "suspend" and not executed:
-                        self._tandai_checkpoint(a, rt["info"])
-                        return
                     gabungan = (str(rt.get("info") or "") + " "
                                 + str(rt.get("feedback_message")
                                       or ""))
-                    if hasil in ("stop", "macet") and not executed \
-                            and is_feedback(gabungan):
-                        self._tandai_feedback(
-                            a, rt["info"], action=tugas["action"],
-                            message=rt.get("feedback_message", ""))
+                    if hasil == "berhenti" and not executed:
+                        if row.get("id") in a.get("claimed", []):
+                            pending = tugas
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown, pending_next)
+                        progres = True
+                        break
+                    if hasil == "sesi_mati" and not executed:
+                        if row.get("id") in a.get("claimed", []):
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown)
+                        self._tandai_sesi_mati(a, rt["info"])
+                        return
+                    if hasil == "please_wait" and not executed:
+                        if row.get("id") in a.get("claimed", []):
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown)
+                        if (a.get("please_wait_until") or 0) \
+                                <= time.time():
+                            self._tandai_please_wait(a, rt["info"])
+                        else:
+                            rt.update(status="COOLDOWN", target="-",
+                                      jeda_sampai=a[
+                                          "please_wait_until"])
+                        return
+                    if hasil in ("stop", "macet", "suspend") \
+                            and not executed \
+                            and is_feedback(gabungan) \
+                            and not is_checkpoint(gabungan):
+                        if row.get("id") in a.get("claimed", []):
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown)
+                        if (a.get("feedback_until") or 0) \
+                                <= time.time():
+                            self._tandai_feedback(
+                                a, rt["info"],
+                                action=tugas["action"],
+                                message=rt.get(
+                                    "feedback_message", ""))
+                        else:
+                            rt.update(status="FEEDBACK", target="-",
+                                      jeda_sampai=a["feedback_until"])
+                        return
+                    if hasil == "suspend" and not executed:
+                        if row.get("id") in a.get("claimed", []):
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown)
+                        if (a.get("checkpoint_recheck_at") or 0) \
+                                <= time.time():
+                            self._tandai_checkpoint(a, rt["info"])
+                        else:
+                            rt.update(
+                                status="SUSPEND", target="-",
+                                jeda_sampai=a[
+                                    "checkpoint_recheck_at"])
                         return
                     if hasil == "stop" and is_checkpoint(gabungan):
                         self._tandai_checkpoint(a, rt["info"])
                         return
                     if hasil == "stop":
+                        if row.get("id") in a.get("claimed", []):
+                            self._set_pending(
+                                a, tugas, target, pending_attempt,
+                                pending_cooldown)
                         rt.update(status="STOP", target="-", jeda_sampai=0)
                         self.store.save()
                         self.notify(f"[{a['nama']}] STOP/suspend: "
@@ -2041,36 +3201,128 @@ class Engine:
                         self._tandai_checkpoint(a, rt["info"])
                         return
                     if hasil == "macet" and not executed:
-                        # If /start already claimed this task, retry
-                        # THIS task next, not a fresh claim.
-                        pending = tugas if row.get("id") in \
-                            a.get("claimed", []) else None
-                        rt.update(status="macet",
-                                  jeda_sampai=time.time() + 60)
+                        # Claimed task: retry THIS task with
+                        # exponential backoff, capped; then park
+                        # it permanently and clear the claim so
+                        # other accounts are not locked forever.
                         rt["macet_count"] += 1
                         if rt["macet_count"] in (3, 10, 30):
                             self.notify(
                                 f"[{a['nama']}] macet {rt['macet_count']}x: "
                                 f"{rt['info'][:160]}")
-                        self._sleep(60, a, gen)
+                        if row.get("id") in a.get("claimed", []):
+                            pending_attempt += 1
+                            tunggu = min(
+                                900, 60 * 2 ** (pending_attempt - 1))
+                            if pending_attempt >= PENDING_MAX_ATTEMPT:
+                                self._clear_pending(
+                                    a, row.get("id"), block=True)
+                                pending = None
+                                pending_attempt = pending_cooldown = 0
+                                pending_next = 0
+                                rotasi = 0
+                                rt.update(
+                                    status="macet",
+                                    jeda_sampai=time.time() + tunggu)
+                                self.store.save()
+                                self.notify(
+                                    f"[{a['nama']}] tugas "
+                                    f"{row.get('id')} diparkir "
+                                    f"permanen sesudah "
+                                    f"{PENDING_MAX_ATTEMPT}x macet, "
+                                    "claim dibersihkan")
+                            else:
+                                pending = tugas
+                                pending_next = time.time() + tunggu
+                                self._set_pending(
+                                    a, tugas, target,
+                                    pending_attempt,
+                                    pending_cooldown, pending_next)
+                                rt.update(status="macet",
+                                          jeda_sampai=pending_next)
+                        else:
+                            if pending and pending["row"].get(
+                                    "id") == row.get("id"):
+                                self._clear_pending(a, row.get("id"))
+                                self.store.save()
+                            pending = None
+                            pending_attempt = pending_cooldown = 0
+                            pending_next = 0
+                            tunggu = 60
+                            rt.update(status="macet",
+                                      jeda_sampai=time.time() + 60)
+                        if a.get("checkpoint_recheck_at") or \
+                                a.get("feedback_until") or \
+                                a.get("please_wait_until"):
+                            # Recheck parkir macet: catatan tetap,
+                            # worker keluar, recheck berikutnya
+                            # sesudah guard 1 jam. Bukan retry
+                            # beruntun di worker yang sama.
+                            rt.update(
+                                status=("SUSPEND" if a.get(
+                                    "checkpoint_recheck_at") else
+                                    "FEEDBACK" if a.get(
+                                        "feedback_until")
+                                    else "COOLDOWN"),
+                                target="-",
+                                jeda_sampai=max(
+                                    _num(a.get(
+                                        "checkpoint_recheck_at")),
+                                    _num(a.get("feedback_until")),
+                                    _num(a.get(
+                                        "please_wait_until")),
+                                    time.time()
+                                    + RECHECK_ATTEMPT_GUARD))
+                            return
+                        progres = True
+                        self._sleep(tunggu, a, gen)
                         break
                     # IG action succeeded (hasil ok/queued, or macet
                     # in api-check after execution): record NOW so
                     # progress x/240 and Q move immediately, then
                     # full jeda below before any next task.
                     rt["macet_count"] = 0
-                    a["checkpoint_info"] = ""
-                    a["checkpoint_since"] = 0
-                    a["checkpoint_recheck_at"] = 0
-                    if a.get("feedback_until"):
-                        self._bersihkan_feedback(a)
+                    # Aksi tulis terverifikasi sukses: satu-satunya
+                    # yang boleh menghapus catatan Suspend /
+                    # PleaseWait. Feedback per-action: hanya aksi
+                    # yang kena feedback yang membersihkannya;
+                    # aksi lain sukses = probe lolos saja.
+                    if a.get("checkpoint_recheck_at"):
+                        a["checkpoint_info"] = ""
+                        a["checkpoint_since"] = 0
+                        a["checkpoint_recheck_at"] = 0
                         self.notify(
-                            f"[{a['nama']}] feedback selesai, "
+                            f"[{a['nama']}] suspend selesai, "
                             "balik ke tab Akun dan jalan lagi")
-                    pending = None
-                    rotasi = 0
-                    if row.get("id") in a.get("claimed", []):
-                        a["claimed"].remove(row.get("id"))
+                    if a.get("please_wait_until"):
+                        a["please_wait_info"] = ""
+                        a["please_wait_until"] = 0
+                        a["please_wait_count"] = 0
+                        self.notify(
+                            f"[{a['nama']}] please-wait selesai, "
+                            "jalan lagi")
+                    if a.get("feedback_until"):
+                        if not a.get("feedback_action") or \
+                                a["feedback_action"] == \
+                                tugas["action"]:
+                            self._bersihkan_feedback(a)
+                            self.notify(
+                                f"[{a['nama']}] feedback selesai, "
+                                "balik ke tab Akun dan jalan lagi")
+                        else:
+                            a["feedback_probe_ok"] = True
+                            self.notify(
+                                f"[{a['nama']}] probe "
+                                f"{tugas['action']} lolos; feedback "
+                                f"{a['feedback_action']} tetap "
+                                "dicatat sampai aksi itu sukses")
+                    if pending and pending["row"].get("id") == \
+                            row.get("id"):
+                        pending = None
+                        pending_attempt = pending_cooldown = 0
+                        pending_next = 0
+                        rotasi = 0
+                    self._clear_pending(a, row.get("id"))
                     if row.get("id") not in a["queue"]:
                         a["queue"].append(row.get("id"))
                     a.setdefault("queue_ts", {})[
@@ -2102,11 +3354,189 @@ class Engine:
                 self.show_profile(a)
 
     # control
+    def _sem_baru(self):
+        """Fresh semaphore only when no worker is alive; swapping
+        it under live workers would let the parallel cap leak."""
+        if not any(t.is_alive() for t in self.threads.values()):
+            self.sem = threading.Semaphore(
+                max(1, int(_num(self.store.settings.get("paralel"),
+                                1)) or 1))
+
+    def _canonical(self, nama):
+        """Stored account name for any capitalisation, else the
+        name as given. Worker/thread/deleting keys are canonical;
+        guarding 'Save1' must stop the 'save1' worker."""
+        a = self.store.find(nama)
+        return a["nama"] if a is not None else (nama or "")
+
+    def _stop_workers_for(self, names, timeout=95):
+        """Mark deleting/replacing (canonical names, fresh
+        ownership token each), stop those workers, block new
+        task/WD work, and wait for the threads to actually exit.
+        Raises TimeoutError (accounts stay blocked, watcher
+        releases only ITS token) instead of deleting/replacing
+        under a live worker. Returns {nama: token}."""
+        names = list(dict.fromkeys(
+            self._canonical(n) for n in names if n))
+        if not names:
+            return {}
+        tokens = {}
+        with self.lock:
+            for nama in names:
+                token = uuid.uuid4().hex
+                tokens[nama] = token
+                self._deleting_tokens[nama] = token
+                self.deleting.add(nama)
+                self.restart_akun.discard(nama)
+                self._stop_event(nama).set()
+            threads = [self.threads[n] for n in names
+                       if n in self.threads]
+        akhir = time.time() + timeout
+        for t in threads:
+            if t is threading.current_thread():
+                continue
+            t.join(max(0, akhir - time.time()))
+        hidup = [n for n in names
+                 if self.threads.get(n) is not None
+                 and self.threads[n].is_alive()
+                 and self.threads[n] is not threading.current_thread()]
+        if hidup:
+            # Jangan macet permanen di deleting: watcher daemon
+            # menunggu worker benar-benar keluar, lalu melepas
+            # blokir token-nya saja. Token/generation: watcher
+            # lama tidak boleh melepas blokir replace yang lebih
+            # baru buat akun yang sama.
+            for n in hidup:
+                self._watch_deleting(n, tokens[n],
+                                     self.threads.get(n))
+            raise TimeoutError(
+                "worker belum berhenti buat " + ", ".join(hidup)
+                + "; hapus/import dibatalkan, akun terblokir "
+                  "sementara dan otomatis dilepas begitu worker "
+                  "keluar, coba lagi sebentar")
+        with self.lock:
+            for nama in names:
+                self.aktif.pop(nama, None)
+                self.threads.pop(nama, None)
+                for tid in [t for t, n in self.task_inflight.items()
+                            if n == nama]:
+                    del self.task_inflight[tid]
+        return tokens
+
+    @contextlib.contextmanager
+    def _replace_locks_for(self, names):
+        """All-or-nothing non-blocking mutex, one per canonical
+        account, shared by replace/delete/import so two tabs
+        (or dashboard+Telegram) cannot race the same account.
+        Busy = TimeoutError, nothing touched."""
+        canon = sorted({self._canonical(n) for n in names if n},
+                       key=str.lower)
+        locks = []
+        try:
+            for nama in canon:
+                with self.lock:
+                    lock = self._replace_locks.setdefault(
+                        nama, threading.Lock())
+                if not lock.acquire(blocking=False):
+                    raise TimeoutError(
+                        f"akun {nama} lagi diganti/dihapus/"
+                        "diimport di tab lain, tunggu selesai "
+                        "lalu coba lagi")
+                locks.append(lock)
+            yield
+        finally:
+            for lock in reversed(locks):
+                lock.release()
+
+    @contextlib.contextmanager
+    def replace_guard(self, nama):
+        """Stop worker akun + tunggu keluar, blokir kerja baru
+        selama sesi/cookie diganti, lepas blokir sesudahnya.
+        Satu replace per akun (mutex kepemilikan): replace/
+        hapus/import bersamaan dari dua tab = yang kedua ditolak
+        bersih, bukan balapan. TimeoutError: replace batal,
+        watcher melepas blokir token-nya begitu worker keluar."""
+        nama = self._canonical(nama)
+        with self._replace_locks_for([nama]):
+            # TimeoutError from _stop_workers_for: worker masih
+            # hidup, blokir deleting TETAP (watcher melepas
+            # dengan tokennya saat worker keluar). JANGAN
+            # _forget di jalur timeout -- itu blocker v3.
+            tokens = self._stop_workers_for([nama])
+            try:
+                yield
+            finally:
+                self._forget_account(nama, tokens.get(nama))
+
+    def _watch_deleting(self, nama, token, thread):
+        def tunggu():
+            if thread is not None:
+                thread.join()
+            # Release only if this token still owns the block
+            # and no newer worker is alive for the account.
+            cur = self.threads.get(nama)
+            if cur is None or not cur.is_alive() \
+                    or cur is thread:
+                self._forget_account(nama, token)
+        threading.Thread(target=tunggu, daemon=True).start()
+
+    def _forget_account(self, nama, token=None):
+        nama = self._canonical(nama)
+        with self.lock:
+            if token is None or \
+                    self._deleting_tokens.get(nama) != token:
+                # Token wajib: lepas tanpa token bisa melepas
+                # blokir operasi lain yang lebih baru (v3).
+                return
+            self._deleting_tokens.pop(nama, None)
+            self.deleting.discard(nama)
+            self.restart_akun.discard(nama)
+            self.aktif.pop(nama, None)
+            self.threads.pop(nama, None)
+            self._stop_event(nama).clear()
+            if not self.aktif and not self._ada_recheck_terjadwal():
+                self.running = False
+
+    def delete_account(self, nama):
+        """Stop the worker and wait, only then remove + save.
+        Timeout/save failure = clean message, account restored
+        in memory, deleting block released by token/watcher."""
+        a = self.store.find(nama)
+        if a is None:
+            return "Akun tidak ada."
+        nama = a["nama"]
+        idx = list(self.store.accounts).index(a)
+        try:
+            with self._replace_locks_for([nama]):
+                tokens = self._stop_workers_for([nama])
+                try:
+                    # Bypass AccountList.remove (mutex/token
+                    # sudah dipegang di sini, jangan dobel).
+                    list.remove(self.store.accounts, a)
+                    try:
+                        self.store.save()
+                    except Exception as e:
+                        with self.store.lock:
+                            if self.store.find(nama) is None:
+                                self.store.accounts.insert(
+                                    min(idx, len(
+                                        self.store.accounts)), a)
+                        return (f"GAGAL hapus {nama}: simpan "
+                                f"gagal ({type(e).__name__}), "
+                                "akun dipertahankan.")
+                finally:
+                    self._forget_account(nama, tokens.get(nama))
+        except TimeoutError as e:
+            return f"GAGAL hapus {nama}: {e}"
+        return f"Akun {nama} dihapus."
+
     def _submit(self, a):
         """Start one worker. Caller holds lock, running=True.
         Never two live workers for one account: a lingering worker
         from a previous run (global stop/start race) blocks submit
         until it actually exits."""
+        if a["nama"] in self.deleting:
+            return False
         lama = self.threads.get(a["nama"])
         if lama is not None and lama.is_alive():
             self._stop_event(a["nama"]).clear()
@@ -2127,14 +3557,16 @@ class Engine:
         with self.lock:
             if not self.running:
                 self.generation += 1     # invalidate lingering workers
-                self.sem = threading.Semaphore(
-                    max(1, self.store.settings["paralel"]))
+                self._sem_baru()
             siap = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
                     and a.get("enabled", True)
+                    and a["nama"] not in self.deleting
                     and not (a.get("feedback_until") or 0)
                     > time.time()
                     and not (a.get("checkpoint_recheck_at") or 0)
+                    > time.time()
+                    and not (a.get("please_wait_until") or 0)
                     > time.time()
                     and self.aktif.get(a["nama"]) != self.generation]
             fb_rest = [a for a in self.store.accounts
@@ -2148,6 +3580,21 @@ class Engine:
             mati = [a for a in self.store.accounts
                     if account_state(a) == "LENGKAP"
                     and not a.get("enabled", True)]
+            istirahat = fb_rest + susp_rest + [
+                a for a in self.store.accounts
+                if a.get("enabled", True)
+                and (a.get("please_wait_until") or 0) > time.time()]
+            if not self.running and not siap and istirahat:
+                # Only parked accounts: engine stays running so
+                # the auto-recheck can fire after cooldown.
+                self.stop_flag.clear()
+                self.running = True
+                self.store.settings["was_running"] = True
+                self.store.save()
+                return (f"{len(istirahat)} akun lagi istirahat "
+                        "Feedback/Suspend/cooldown, recheck "
+                        "otomatis sesudahnya. Tidak ada yang "
+                        "dipaksa jalan sekarang.")
             if not self.running and not siap:
                 if mati:
                     return ("Semua akun LENGKAP lagi dimatikan manual. "
@@ -2187,20 +3634,20 @@ class Engine:
             if state != "LENGKAP":
                 return (f"{a['nama']} belum bisa jalan: {state}. "
                         "Login/import sesi + pasang cookie dulu.")
+            if a["nama"] in self.deleting:
+                return f"{a['nama']} lagi dihapus/diganti."
             a["enabled"] = True
-            a["checkpoint_info"] = ""
-            a["checkpoint_since"] = 0
-            a["checkpoint_recheck_at"] = 0
-            if not _recheck and a.get("feedback_until"):
+            if not _recheck:
                 # Manual COBA LAGI overrides the freeze (Egi's
-                # call); auto-recheck keeps the record so the
-                # account stays in Feedback tab during attempt
-                # and success/failure decides where it lands.
-                self._bersihkan_feedback(a)
+                # call). Auto-recheck must NOT clear any parked
+                # record before a successful IG write action.
+                self._clear_park(a)
+                a["recheck_attempt_at"] = 0
             rt = a["_rt"]
             if rt.get("status") in ("STOP", "ERROR", "macet",
                                     "dimatikan", "SESI MATI",
-                                    "FEEDBACK", "SUSPEND"):
+                                    "FEEDBACK", "SUSPEND",
+                                    "COOLDOWN"):
                 rt.update(status="antri", info="", macet_count=0,
                           jeda_sampai=0)
             self.store.save()
@@ -2214,8 +3661,7 @@ class Engine:
                 return f"{a['nama']} sudah jalan."
             if not self.running:
                 self.generation += 1
-                self.sem = threading.Semaphore(
-                    max(1, self.store.settings["paralel"]))
+                self._sem_baru()
                 self.stop_flag.clear()
                 self.running = True
                 self.store.settings["was_running"] = True
@@ -2237,10 +3683,12 @@ class Engine:
             target, dilewati = [], 0
             for a in list(self.store.accounts):
                 if not a.get("enabled", True) \
-                        or account_state(a) != "LENGKAP":
+                        or account_state(a) != "LENGKAP" \
+                        or a["nama"] in self.deleting:
                     continue
                 if (a.get("feedback_until") or 0) > now \
-                        or (a.get("checkpoint_recheck_at") or 0) > now:
+                        or (a.get("checkpoint_recheck_at") or 0) > now \
+                        or (a.get("please_wait_until") or 0) > now:
                     dilewati += 1
                     continue
                 st = a["_rt"].get("status") or "antri"
@@ -2253,14 +3701,17 @@ class Engine:
                     target.append(a)
                 elif st == "antri" and not hidup:
                     target.append(a)          # belum jalan
+                elif a.get("pending_task") and not hidup:
+                    # Pending persisten belum selesai tapi worker
+                    # mati: Jalankan Ulang menyelesaikannya dulu.
+                    target.append(a)
             if not target:
                 return ("Tidak ada akun macet/nunggu/belum jalan "
                         "buat dijalankan ulang. Yang jalan, jeda, "
                         "Feedback dan Suspend tidak diganggu.")
             if not self.running:
                 self.generation += 1
-                self.sem = threading.Semaphore(
-                    max(1, self.store.settings["paralel"]))
+                self._sem_baru()
                 self.stop_flag.clear()
                 self.running = True
                 self.store.settings["was_running"] = True
@@ -2301,8 +3752,10 @@ class Engine:
                             jeda_sampai=0)
             self.store.save()
             jalan = a["nama"] in self.aktif
-            if not self.aktif:
+            if not self.aktif and not self._ada_recheck_terjadwal():
                 self.running = False
+                self.store.settings["was_running"] = False
+                self.store.save()
             return (f"{a['nama']} dimatikan"
                     + (" setelah tugas berjalannya selesai."
                        if jalan else ".")
@@ -2319,6 +3772,8 @@ class Engine:
             a = self.store.find(nama)
             if a is None:
                 return "Akun tidak ada."
+            if a["nama"] in self.deleting:
+                return f"{a['nama']} lagi dihapus/diganti."
             if not proxy_url(self.store.settings, a["nama"],
                              a.get("proxy_salt", 0)):
                 return ("Proxy lagi mati / belum lengkap, IP tidak "
@@ -2375,25 +3830,21 @@ class Engine:
                 if self.running and (gen != self.generation
                                      or restart) \
                         and a.get("enabled", True) \
+                        and a["nama"] not in self.deleting \
                         and account_state(a) == "LENGKAP" \
                         and a["nama"] not in self.aktif:
                     self._submit(a)
-                if not self.aktif and not any(
-                        x.get("enabled", True)
-                        and ((x.get("checkpoint_recheck_at") or 0)
-                             > time.time()
-                             or (x.get("feedback_until") or 0)
-                             > time.time())
-                        for x in self.store.accounts):
-                    # Keep engine "running" while checkpoint /
-                    # feedback accounts rest, so auto-recheck
-                    # can fire.
+                if not self.aktif and \
+                        not self._ada_recheck_terjadwal():
+                    # Keep engine "running" while parked accounts
+                    # rest (due or future), so recheck can fire.
                     self.running = False
 
     def stop(self):
         """Global STOP: all accounts stop. Per-account on/off
         choices are kept, so JALANKAN later resumes enabled only."""
         with self.lock:
+            self._perlu_resume = False
             self.generation += 1
             self.restart_akun.clear()
             self.stop_flag.set()
@@ -2404,22 +3855,43 @@ class Engine:
                 "selesai. Pilihan nyala/mati per akun tetap tersimpan.")
 
     def cek(self):
+        if not hasattr(self, "_cek_lock"):
+            self._cek_lock = threading.Lock()
+        if not self._cek_lock.acquire(blocking=False):
+            return "CEK lagi jalan, tunggu hasil yang itu dulu."
         def run():
-            for a in list(self.store.accounts):
-                if account_state(a) != "LENGKAP":
-                    continue
-                try:
-                    sisa = []
-                    for tid in list(a["queue"]):
-                        self._pace_submit(a)
-                        c = self._post(a, f"/api/tasks/{tid}/api-check")
-                        if c.get("code") == "queued" and not c.get("found"):
+            try:
+                for a in list(self.store.accounts):
+                    if account_state(a) != "LENGKAP" \
+                            or a["nama"] in self.deleting:
+                        continue
+                    try:
+                        sisa = []
+                        for tid in list(a["queue"]):
+                            try:
+                                self._pace_submit(a)
+                                c = self._post(
+                                    a, f"/api/tasks/{tid}/api-check")
+                            except Exception:
+                                sisa.append(tid)   # unknown: simpan
+                                continue
+                            # Only a definitive found/approved
+                            # drops the queue entry; queued and
+                            # unknown/error responses keep it.
+                            if c.get("found") or c.get("status") in (
+                                    "approved", "done", "ok"):
+                                continue
                             sisa.append(tid)
-                    a["queue"] = sisa
-                    self.show_profile(a, True)
-                except Exception:
-                    pass
-            self.notify("CEK selesai.\n" + self.status_text())
+                        a["queue"] = sisa
+                        a["queue_ts"] = {
+                            str(t): (a.get("queue_ts") or {}).get(
+                                str(t), time.time()) for t in sisa}
+                        self.show_profile(a, True)
+                    except Exception:
+                        pass
+                self.notify("CEK selesai.\n" + self.status_text())
+            finally:
+                self._cek_lock.release()
         threading.Thread(target=run, daemon=True).start()
         return "CEK jalan, hasil dikirim sebentar lagi."
 
@@ -2436,7 +3908,7 @@ class Engine:
         masalah = [a for a in self.store.accounts
                    if a["_rt"].get("status") in
                    ("STOP", "SESI MATI", "ERROR", "macet",
-                    "FEEDBACK", "SUSPEND")]
+                    "FEEDBACK", "SUSPEND", "COOLDOWN")]
         tugas = sum(len([t for t in a["history"] if now - t < 86400])
                     for a in self.store.accounts)
         return ("LAPORAN Panel Tugas\n"

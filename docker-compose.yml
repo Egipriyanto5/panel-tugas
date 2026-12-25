@@ -4,7 +4,14 @@ services:
     container_name: panel-tugas
     restart: unless-stopped
     env_file: .env
+    environment:
+      # Di dalam container selalu 0.0.0.0; yang mengatur akses
+      # dari luar adalah bind port di host di bawah.
+      DASHBOARD_BIND: "0.0.0.0"
     volumes:
       - ./data:/app/data
     ports:
-      - "${DASHBOARD_PORT:-18081}:${DASHBOARD_PORT:-18081}"
+      # Default tetap terbuka seperti sebelumnya. Lebih aman:
+      # isi DASHBOARD_BIND=127.0.0.1 di .env lalu akses lewat
+      # HTTPS reverse proxy / SSH tunnel / Tailscale.
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-18081}:${DASHBOARD_PORT:-18081}"

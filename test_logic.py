@@ -1,6 +1,8 @@
 """Unit test logika murni, data dummy. Jalan: python3 test_logic.py"""
+import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -11,6 +13,61 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine as eng
 
 gagal = []
+
+
+# --- jam palsu + tidur cepat -------------------------------------
+# Backoff/rotasi/jeda sekarang menit-jaman (rotasi 429 tunggu
+# 5-10 menit, macet backoff sampai 900s, cooldown escalating).
+# Kalau _sleep dipalsukan tanpa memajukan jam, pending_next tetap
+# di masa depan dan worker busy-wait sampai waktu asli lewat
+# (suite pernah 18 menit). Jadi: eng.time diganti shim yang bisa
+# dimajukan, dan tidur_cepat() mencatat + memajukan jam sejumlah
+# detik tidurnya. Offset di-reset di awal blok yang membandingkan
+# timestamp engine dengan time.time() asli.
+class _JamPalsu:
+    def __init__(self, asli):
+        self._asli = asli
+        self.offset = 0.0
+
+    def time(self):
+        return self._asli.time() + self.offset
+
+    def monotonic(self):
+        return self._asli.monotonic()
+
+    def sleep(self, sec):
+        return self._asli.sleep(sec)
+
+    def advance(self, sec):
+        self.offset += max(0.0, float(sec or 0))
+
+    def reset(self):
+        self.offset = 0.0
+
+    def __getattr__(self, nama):
+        return getattr(self._asli, nama)
+
+
+JAM = _JamPalsu(time)
+eng.time = JAM
+
+
+def tidur_cepat(e, catatan=None):
+    """Pasang e._sleep palsu: catat detiknya, majukan jam palsu,
+    langsung kembali (tidak tidur asli)."""
+    def _tidur(sec, a=None, gen=None):
+        if catatan is not None:
+            catatan.append(sec)
+        JAM.advance(sec)
+        return True
+    e._sleep = _tidur
+    return _tidur
+
+
+# Loop latar (sweep WD 5 mnt / recheck 30s) bukan yang dites di
+# sini; matikan biar tidak ikut campur di tengah suite.
+eng.Engine._wd_loop = lambda self: None
+eng.Engine._checkpoint_loop = lambda self: None
 
 
 def cek(nama, kondisi):
@@ -51,7 +108,10 @@ cek("merge action benar", [t["action"] for t in merged]
 cek("like URL", eng.parse_like_target(rows_l[2]) is not None)
 cek("like username polos ditolak",
     eng.parse_like_target({"target": "sevatattoo"}) is None
-    or True)  # >=8 char lolos sebagai shortcode, sesuai app
+    and eng.parse_like_target({"target": "user_12345"}) is None
+    and eng.parse_like_target({"target": "abc-def12"}) is None
+    and eng.parse_like_target({"shortcode": "ABC123xyz"})
+    == "ABC123xyz")
 cek("like kosong", eng.parse_like_target({"target": ""}) is None)
 cek("like numeric", eng.parse_like_target(
     {"target": "1234567890123"}) == "1234567890123")
@@ -145,6 +205,26 @@ with tempfile.TemporaryDirectory() as td:
     cek("import format Android", (baru, ganti) == (1, 0)
         and eng.account_state(st2.find("dariapp")) == "LENGKAP"
         and abs(st2.find("dariapp")["history"][0] - now) < 2)
+    # Export lama membawa wd_last_id numerik (withdrawalId
+    # pr.social): import harus menerima + menormalkan ke teks,
+    # bukan menolak export-nya sendiri.
+    for nilai, harap in ((4242, "4242"), (4242.0, "4242"),
+                         ("4242", "4242"), ("", ""), (None, "")):
+        st2.import_json(json.dumps({"accounts": [{
+            "nama": "wdid1", "sessionid": "s", "cookie_kd": "k",
+            "cookie_token": "t", "wd_last_id": nilai}]}))
+        cek(f"import wd_last_id {nilai!r} -> {harap!r}",
+            st2.find("wdid1")["wd_last_id"] == harap)
+    st2.find("wdid1")["wd_last_id"] = 7777   # bentuk export lama
+    st2.import_json(st2.export_json())
+    cek("roundtrip export wd_last_id numerik tidak ditolak",
+        st2.find("wdid1")["wd_last_id"] == "7777")
+    try:
+        st2.import_json(json.dumps({"accounts": [{
+            "nama": "wdid1", "wd_last_id": {"x": 1}}]}))
+        cek("import wd_last_id object ditolak", False)
+    except ValueError:
+        cek("import wd_last_id object ditolak", True)
 
 # per-account on/off (enabled flag + engine submit filtering)
 cek("enabled default nyala", eng.normalize_account(
@@ -218,6 +298,7 @@ with tempfile.TemporaryDirectory() as td:
 
 # follow sukses tapi api-check tidak queued: tetap tercatat + jeda penuh
 # (bug live 23 Des: Q/progres 0, follow 3x beruntun)
+JAM.reset()
 with tempfile.TemporaryDirectory() as td:
     st = eng.Store(os.path.join(td, "accounts.json"))
     acc = eng.normalize_account(
@@ -231,14 +312,9 @@ with tempfile.TemporaryDirectory() as td:
     e.show_profile = lambda a, force=False: None
     eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
     eksekusi, tidur = [], []
-    asli_sleep = e._sleep
-
-    def fake_sleep(sec, a=None, gen=None):
-        tidur.append(sec)
-        # majukan waktu semu: geser history ke belakang
-        acc["history"] = [t - sec for t in acc["history"]]
-        return True
-    e._sleep = fake_sleep
+    # tidur palsu memajukan jam palsu: jeda/backoff/cooldown
+    # tercatat tapi tidak menunggu waktu asli.
+    tidur_cepat(e, tidur)
 
     def fake_post(a, path, body=None):
         if path.endswith("/start"):
@@ -268,6 +344,11 @@ with tempfile.TemporaryDirectory() as td:
     cek("jeda penuh antar tugas (>=300s tercatat)",
         sum(1 for s in tidur if s >= 300) >= 1)
     # api-check queued/wait_min dikenali
+    # _kerjakan langsung (gen=None): pace submit tidur asli
+    # sejumlah slot monotonic yang menumpuk -> stub dulu, pace
+    # aslinya dites terpisah di bawah.
+    pace_asli = e._pace_submit
+    e._pace_submit = lambda a, gen=None: True
     e._post = lambda a, path, body=None: (
         {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
         if path.endswith("/start") else {"wait_min": 60})
@@ -394,6 +475,7 @@ with tempfile.TemporaryDirectory() as td:
     cek("claim penuh di-throttle: maks 8 start lalu istirahat",
         len(starts3) == 8 and tidur.count(5) >= 7
         and acc["queue"] == [])
+    e._pace_submit = pace_asli
     # pacing submit: jeda minimal 5s per akun, 1s global (Egi:
     # nembak tugas tidak bisa beruntun, jeda submit minimal 5s)
     cek("next_submit_slot: akun 5s, global 1s, bebas kalau lama",
@@ -571,6 +653,7 @@ with tempfile.TemporaryDirectory() as td:
 
 # rotasi IP otomatis: 429/koneksi gagal -> IP baru, retry tugas sama;
 # FeedbackRequired/challenge TIDAK rotasi (STOP/istirahat)
+JAM.reset()
 cek("perlu_ganti_ip: 429 + koneksi ya, feedback/challenge tidak",
     eng.perlu_ganti_ip("ClientThrottledError: 429 Too Many Requests")
     and eng.perlu_ganti_ip(
@@ -595,7 +678,9 @@ with tempfile.TemporaryDirectory() as td:
     e.show_profile = lambda a, force=False: None
     eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
     tidur = []
-    e._sleep = lambda sec, a=None, gen=None: tidur.append(sec) or True
+    # Rotasi tunggu 5-10 menit: dicatat + jam dimajukan, bukan
+    # tidur asli (itu yang bikin suite belasan menit).
+    tidur_cepat(e, tidur)
     e._post = lambda a, path, body=None: (
         {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
         if path.endswith("/start") else {"code": "queued"})
@@ -619,7 +704,7 @@ with tempfile.TemporaryDirectory() as td:
         and acc["queue"] == [55]
         and any("429, ganti IP otomatis (generasi 1), retry 1/3" in k
                 for k in kejadian)
-        and any(30 <= s <= 60 for s in tidur))
+        and any(300 <= s <= 600 for s in tidur))
     # error koneksi terus: rotasi maks 3x lalu macet, tidak loop selamanya
     acc.update(enabled=True, history=[], queue=[], claimed=[],
                proxy_salt=0)
@@ -667,6 +752,7 @@ with tempfile.TemporaryDirectory() as td:
                 for k in kejadian))
 
 # auto-WD: wallet dari API cabinet/wallet, balance >$0.10 submit
+JAM.reset()
 WALLET_DUMMY = "0x" + "ab" * 20
 WALLET_API = "0x" + "cd" * 20
 cek("wd_amount floor sen, tepat 0.10 belum",
@@ -753,9 +839,14 @@ with tempfile.TemporaryDirectory() as td:
     cek("WD wallet dari API submit $0.14 body benar",
         hasil["status"] == "ok" and len(kirim) == 1
         and gets[0] == ("/api/cabinet/wallet", "/wallet")
-        and kirim[0][1] == {"amount": 0.14, "method": "usdt_bep20",
-                            "wallet_address": WALLET_API, "key": ""}
-        and acc["wd_last_id"] == 4242
+        and kirim[0][1]["amount"] == 0.14
+        and kirim[0][1]["method"] == "usdt_bep20"
+        and kirim[0][1]["wallet_address"] == WALLET_API
+        # key = idempotency UUID dari intent, tidak boleh kosong
+        and len(kirim[0][1]["key"]) == 32
+        and all(c in "0123456789abcdef" for c in kirim[0][1]["key"])
+        and acc["wd_last_id"] == "4242"
+        and acc["wd_intent"] is None
         and any("WD terkirim $0.14 ke ...cdcdcd (ID 4242)" in k
                 for k in kejadian)
         and WALLET_API not in " ".join(kejadian))
@@ -824,7 +915,7 @@ with tempfile.TemporaryDirectory() as td:
                 for r in log_file))
     sub = [r for r in log_file if r["status"] == "submitted"][0]
     cek("log WD submitted: amount/ID/wallet tersamar, tanpa wallet utuh",
-        sub["amount"] == 0.14 and sub["withdrawal_id"] == 4242
+        sub["amount"] == 0.14 and sub["withdrawal_id"] == "4242"
         and sub["wallet_masked"] == "...cdcdcd"
         and WALLET_API not in json.dumps(log_file)
         and WALLET_DUMMY not in json.dumps(log_file))
@@ -847,8 +938,14 @@ with tempfile.TemporaryDirectory() as td:
     st.record_wd("wd1", "skipped", message="alasan sama")
     cek("log WD skip sama didedupe",
         len(st.wd_log) == n0 + 1)
-    for i in range(600):
-        st.record_wd("cap", "error", message=f"e{i}", code="X")
+    tulis_asli = eng._atomic_write_json
+    eng._atomic_write_json = lambda path, obj: None
+    try:
+        for i in range(600):
+            st.record_wd("cap", "error", message=f"e{i}", code="X")
+    finally:
+        eng._atomic_write_json = tulis_asli
+    eng._atomic_write_json(st.wd_log_path, st.wd_log)
     cek("log WD cap 500",
         len(st.wd_log) == 500
         and st.wd_log[-1]["message"] == "e599")
@@ -888,11 +985,17 @@ with tempfile.TemporaryDirectory() as td:
         def pasang_cookie(self, a, cookie):
             raise AssertionError("cookie kosong tidak boleh dipasang")
 
-    msg = dash.import_sesi(FakeEngine(), {
-        "username": "sesiMati1", "cookie": "",
-        "text": json.dumps({"authorization_data": {
-            "sessionid": "sesi-baru", "ds_user_id": 777},
-            "cookies": {"csrftoken": "csrf-baru"}})})
+    _cek_asli = dash.ig.check_account
+    dash.ig.check_account = lambda a, proxy=None: {
+        "status": "aktif", "username": "sesiMati1"}
+    try:
+        msg = dash.import_sesi(FakeEngine(), {
+            "username": "sesiMati1", "cookie": "",
+            "text": json.dumps({"authorization_data": {
+                "sessionid": "sesi-baru", "ds_user_id": 777},
+                "cookies": {"csrftoken": "csrf-baru"}})})
+    finally:
+        dash.ig.check_account = _cek_asli
     cek("perbaiki sesi: cookie pr.social lama dipertahankan",
         acc["cookie_token"] == "token-lama"
         and acc["cookie_kd"] == "kd-lama"
@@ -1026,11 +1129,14 @@ cek("UI mockup bersih: hero/alert/stats/tabs/kartu/setting",
     and "akun_contoh" not in dash.DASH_HTML
     and "Download HTML" not in dash.DASH_HTML)
 cek("tes proxy simpan form dulu baru tes",
-    "await saveSettings();\n await post(\"/api/proxy-test\"" in dash.DASH_HTML)
+    'await post("/api/proxy-save-test",body)' in dash.DASH_HTML
+    and "proxy_host:document.getElementById" in dash.DASH_HTML
+    and "await saveSettings" not in dash.DASH_HTML)
 cek("stats id span valid, tidak ada teks literal id=",
     all(f'<span id="st_{k}">0</span>' in dash.DASH_HTML
         for k in ["aktif","jeda","stop","macet","wd"])
     and '</i> id="st_' not in dash.DASH_HTML)
+JAM.reset()
 # Q macet 24 Des: rebutan claim antar akun + penuh cache + prune Q
 with tempfile.TemporaryDirectory() as td:
     st = eng.Store(os.path.join(td, "accounts.json"))
@@ -1143,6 +1249,7 @@ with tempfile.TemporaryDirectory() as td:
         e._recheck_checkpoint_once() == [])
 
 
+JAM.reset()
 # FeedbackRequired terpisah (Egi 24 Des): tab Feedback, freeze,
 # cooldown parse/escalating, recheck stagger, sukses balik Akun
 cek("is_feedback + parse wait ID/EN",
@@ -1173,7 +1280,7 @@ with tempfile.TemporaryDirectory() as td:
     log = []
     e = eng.Engine(st, log.append)
     e.show_profile = lambda a, force=False: None
-    e._sleep = lambda sec, a=None, gen=None: True
+    tidur_cepat(e)
     now = time.time()
     e._tandai_feedback(f1, "FeedbackRequired: feedback_required",
                        action="follow",
@@ -1269,6 +1376,7 @@ cek("ig feedback_message dari last_json",
             "feedback_message": "coba lagi dalam 24 jam"}})())
     == "coba lagi dalam 24 jam")
 
+JAM.reset()
 # Suspend terpisah + Jalankan Ulang (Egi 25 Des)
 cek("UI tab Suspend terpisah + tombol Jalankan Ulang",
     'data-tab="suspend"' in dash.DASH_HTML
@@ -1276,7 +1384,7 @@ cek("UI tab Suspend terpisah + tombol Jalankan Ulang",
     and 'id="susp_cards"' in dash.DASH_HTML
     and "renderSuspend" in dash.DASH_HTML
     and "JALANKAN ULANG" in dash.DASH_HTML
-    and "control('ulang')" in dash.DASH_HTML)
+    and 'data-act="control" data-arg="ulang"' in dash.DASH_HTML)
 with tempfile.TemporaryDirectory() as td:
     st = eng.Store(os.path.join(td, "accounts.json"))
     def mk(nama, status, **kw):
@@ -1324,6 +1432,7 @@ with tempfile.TemporaryDirectory() as td:
 
 
 
+JAM.reset()
 # Deteksi suspend total (Egi 25 Des: suspend masih follow+claim)
 import ig as igmod
 cek("suspend variants EN/ID/error_type terdeteksi",
@@ -1335,7 +1444,10 @@ cek("suspend variants EN/ID/error_type terdeteksi",
     and igmod.is_suspend_error("AccountSuspended", "")
     and igmod.is_suspend_error("ClientError", "akun dinonaktifkan")
     and igmod.is_suspend_error(last_json={"challenge": {"x": 1}})
-    and igmod.is_suspend_error(last_json={"user": {"is_active": False}})
+    and igmod.is_suspend_error(
+        last_json={"user": {"is_active": False}}, own_account=True)
+    and not igmod.is_suspend_error(
+        last_json={"user": {"is_active": False}})
     and not igmod.is_suspend_error("ClientError", "media not found")
     and "AccountSuspended" in igmod.STOP_EXCEPTIONS
     and not eng.perlu_ganti_ip("AccountSuspended 429"))
@@ -1350,9 +1462,7 @@ with tempfile.TemporaryDirectory() as td:
     st.settings.update(paralel=5, jeda_menit=6)
     e = eng.Engine(st, lambda t: None)
     e.show_profile = lambda a, force=False: None
-    e._sleep = lambda sec, a=None, gen=None: (
-        acc.__setitem__("history",
-                        [t - sec for t in acc["history"]]), True)[-1]
+    tidur_cepat(e)
     posts, claims = [], []
     e._post = lambda a, path, body=None: (
         posts.append(path),
@@ -1386,7 +1496,9 @@ with tempfile.TemporaryDirectory() as td:
     acc["checkpoint_info"] = ""; acc["checkpoint_since"] = 0
     acc["checkpoint_recheck_at"] = 0
     acc["enabled"] = True; acc["history"] = []; acc["queue"] = []
-    acc["claimed"] = []; claims.clear(); posts.clear()
+    acc["claimed"] = []; acc["pending_task"] = None
+    acc["blocked_tasks"] = {}
+    claims.clear(); posts.clear()
     cek_seq = [{"status": "aktif"},
                {"status": "suspend", "info": "AccountSuspended"}]
     eng.ig.check_account = lambda a, proxy=None: cek_seq.pop(0)
@@ -1403,6 +1515,918 @@ with tempfile.TemporaryDirectory() as td:
         and acc["queue"] == [1]
         and sum(1 for x in posts if x.endswith("/start")) == 1)
 
+
+# ================================================================
+# Prioritas laporan 25 Des: feedback!=suspend, parkir recheck
+# awet, semaphore lokal, pending cap/expiry, state korup,
+# WD intent unknown, dashboard reauth/body/XSS/rate-limit,
+# stop worker sebelum delete/import.
+# ================================================================
+def mk_acc(st, nama, **kw):
+    a = eng.normalize_account(
+        {"nama": nama, "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 123, **kw})
+    a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(a)
+    return a
+
+
+def mk_engine(st, log=None):
+    e = eng.Engine(st, (log.append if log is not None
+                        else lambda t: None))
+    e.show_profile = lambda a, force=False: None
+    tidur_cepat(e)
+    e._pace_submit = lambda a, gen=None: True
+    return e
+
+
+# --- feedback bukan suspend (tipe exception menang) ---
+JAM.reset()
+_pesan_fb = ("Your account has been temporarily blocked. "
+             "Please try again in 24 hours.")
+cek("feedback bukan suspend: klasifikasi engine+ig",
+    eng.is_feedback("FeedbackRequired: " + _pesan_fb)
+    and not eng.is_checkpoint("FeedbackRequired: " + _pesan_fb)
+    and not eng.perlu_ganti_ip("FeedbackRequired 429")
+    and igmod._classify_error(
+        "FeedbackRequired", _pesan_fb,
+        {"feedback_message": _pesan_fb}) == "feedback"
+    and not igmod.is_suspend_error(
+        "FeedbackRequired", _pesan_fb,
+        {"feedback_message": _pesan_fb,
+         "media": {"user": {"is_active": False}}})
+    and igmod._classify_error(
+        "PleaseWaitFewMinutes", "please wait a few minutes")
+        == "please_wait"
+    and igmod._classify_error("LoginRequired", "login_required")
+        == "mati")
+cek("sinyal suspend eksplisit tetap menang atas feedback",
+    igmod._classify_error(
+        "FeedbackRequired", _pesan_fb,
+        {"error_type": "account_disabled"}) == "suspend"
+    and igmod._classify_error(
+        "FeedbackRequired", _pesan_fb,
+        {"challenge": {"api_path": "/challenge/"}}) == "suspend"
+    and eng.is_checkpoint("FeedbackRequired account_disabled"))
+
+# --- parkir recheck awet: tidak dibersihkan sebelum aksi sukses ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    now = eng.time.time()
+    fb = mk_acc(st, "parkfb", feedback_until=now - 10,
+                feedback_action="follow", feedback_count=1)
+    susp = mk_acc(st, "parksusp", checkpoint_recheck_at=now - 10,
+                  checkpoint_info="AccountSuspended")
+    e = mk_engine(st)
+    e.running = True
+    mulai = []
+    e.start_account = lambda nama, _recheck=False: mulai.append(nama)
+    cek("recheck feedback: parkir awet + guard 1 jam",
+        e._recheck_feedback_once(now=now) == ["parkfb"]
+        and fb["feedback_until"] == now - 10
+        and fb["recheck_attempt_at"] == now
+        and e._recheck_feedback_once(now=now) == []
+        and e._recheck_feedback_once(now=now + 3600) == ["parkfb"]
+        and fb["feedback_until"] == now - 10)
+    cek("recheck suspend: parkir awet + guard 1 jam",
+        e._recheck_checkpoint_once(now=now) == ["parksusp"]
+        and susp["checkpoint_recheck_at"] == now - 10
+        and e._recheck_checkpoint_once(now=now) == [])
+    # start_account jalur recheck tidak menghapus parkir;
+    # jalur manual (COBA LAGI) memang menghapus.
+    e2 = mk_engine(st)
+    jalan = []
+    e2._jalan = lambda a, gen: jalan.append(
+        (a["nama"], a["feedback_until"]))
+    e2.start_account("parkfb", _recheck=True)
+    for _ in range(100):
+        if "parkfb" not in e2.threads:
+            break
+        time.sleep(0.01)
+    cek("start_account recheck: parkir tidak dibersihkan",
+        jalan == [("parkfb", now - 10)]
+        and fb["feedback_until"] == now - 10)
+    e2.start_account("parkfb")
+    for _ in range(100):
+        if "parkfb" not in e2.threads:
+            break
+        time.sleep(0.01)
+    cek("start_account manual: parkir dibersihkan (COBA LAGI)",
+        fb["feedback_until"] == 0)
+    # macet saat recheck: parkir tetap, pending tersimpan
+    fb.update(feedback_until=now - 10, feedback_action="follow",
+              feedback_count=1, history=[], queue=[], claimed=[],
+              pending_task=None)
+    fb["_rt"].update(status="antri", info="", macet_count=0)
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
+    parkir_saat_aksi = []
+    eng.ig.do_action = lambda act, target, a, proxy=None: (
+        parkir_saat_aksi.append(a["feedback_until"])
+        or {"status": "macet", "info": "gagal sekali"})
+    e2._post = lambda a, path, body=None: (
+        {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"code": "queued"})
+    e2._ambil_tugas = lambda a: [
+        {"row": {"id": 61, "target": "@x", "reward": 1},
+         "action": "follow"}]
+    e2._jalan_isi(fb, e2.generation)
+    cek("recheck macet: parkir awet, status FEEDBACK, pending ada",
+        parkir_saat_aksi == [now - 10]
+        and fb["feedback_until"] == now - 10
+        and fb["_rt"]["status"] == "FEEDBACK"
+        and fb["queue"] == []
+        and fb["pending_task"]["row"]["id"] == 61)
+
+# --- semaphore lokal: release objek yang di-acquire ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "sem1")
+    e = mk_engine(st)
+    sem_lama = threading.Semaphore(1)
+    sem_baru = threading.Semaphore(1)
+    e.sem = sem_lama
+
+    def jalan_tukar(a, gen):
+        e.sem = sem_baru          # start baru menukar semaphore
+        assert sem_baru.acquire(blocking=False)
+    e._jalan_isi = jalan_tukar
+    e._jalan(acc, e.generation)
+    cek("semaphore lokal: yang di-release yang di-acquire",
+        sem_lama.acquire(blocking=False)
+        and not sem_baru.acquire(blocking=False))
+    sem_lama.release(); sem_baru.release()
+    # _sem_baru tidak menukar saat worker masih hidup
+    class Hidup:
+        def is_alive(self):
+            return True
+    e.threads = {"sem1": Hidup()}
+    e._sem_baru()
+    cek("_sem_baru: worker hidup, semaphore tidak ditukar",
+        e.sem is sem_baru)
+    e.threads = {}
+    st.settings["paralel"] = 3
+    e._sem_baru()
+    cek("_sem_baru: tidak ada worker, semaphore baru = paralel",
+        e.sem is not sem_baru
+        and all(e.sem.acquire(blocking=False) for _ in range(3))
+        and not e.sem.acquire(blocking=False))
+
+# --- pending cap + expiry ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "pend1")
+    e = mk_engine(st)
+    now = eng.time.time()
+    acc["claimed"] = [1, 2]
+    acc["claimed_meta"] = {
+        "1": {"claimed_at": now - eng.CLAIMED_TTL - 1},
+        "2": {"claimed_at": now - 60}}
+    acc["blocked_tasks"] = {"7": now - 1, "8": now + 3600}
+    acc["pending_task"] = {
+        "row": {"id": 1}, "action": "follow", "target": "@x",
+        "attempt": 2, "cooldown_attempt": 0,
+        "claimed_at": now - eng.CLAIMED_TTL - 1, "next_retry_at": 0}
+    hasil = e._prune_claimed(acc, now=now)
+    cek("pending/claimed/blocked kedaluwarsa dibersihkan",
+        hasil is None and acc["pending_task"] is None
+        and acc["claimed"] == [2]
+        and acc["blocked_tasks"] == {"8": now + 3600})
+    acc["pending_task"] = {
+        "row": {"id": 2, "target":
+                "https://www.instagram.com/p/ABC123xyz/"}, "action": "like",
+        "target": "https://www.instagram.com/p/ABC123xyz/",
+        "attempt": 1, "cooldown_attempt": 3,
+        "claimed_at": now - 60, "next_retry_at": now + 30}
+    hasil = e._prune_claimed(acc, now=now)
+    cek("pending segar dipertahankan apa adanya",
+        hasil["row"]["id"] == 2 and hasil["attempt"] == 1
+        and hasil["cooldown_attempt"] == 3)
+    # pending persisten lewat restart + export/import
+    st.save()
+    st2 = eng.Store(os.path.join(td, "accounts.json"))
+    st3 = eng.Store(os.path.join(td, "lain.json"))
+    st3.import_json(st.export_json())
+    cek("pending persist restart + export/import",
+        st2.find("pend1")["pending_task"]["row"]["id"] == 2
+        and st3.find("pend1")["pending_task"]["action"] == "like")
+    # macet berulang: cap attempt -> parkir permanen + blocked
+    acc.update(history=[], queue=[], claimed=[], pending_task=None,
+               blocked_tasks={}, enabled=True)
+    acc["_rt"].update(status="antri", info="", macet_count=0)
+    tidur = []
+    tidur_cepat(e, tidur)
+    starts, aksi = [], [0]
+    e._post = lambda a, path, body=None: (
+        starts.append(path)
+        or {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"code": "queued"})
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
+
+    def aksi_macet(act, target, a, proxy=None):
+        aksi[0] += 1
+        if aksi[0] >= eng.PENDING_MAX_ATTEMPT:
+            a["enabled"] = False
+        return {"status": "macet", "info": "gagal terus"}
+    eng.ig.do_action = aksi_macet
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 71, "target": "@x", "reward": 1},
+         "action": "follow"}]
+    e._jalan_isi(acc, e.generation)
+    cek("pending macet cap: parkir permanen, claim bersih, blocked",
+        aksi[0] == eng.PENDING_MAX_ATTEMPT
+        and acc["pending_task"] is None and acc["claimed"] == []
+        and acc["blocked_tasks"].get("71", 0) > eng.time.time()
+        and all(x in tidur for x in (60, 120, 240, 480, 900)))
+    # cooldown berulang: cap -> parkir permanen, aksi tidak pernah
+    acc.update(history=[], queue=[], claimed=[], pending_task=None,
+               blocked_tasks={}, enabled=True)
+    acc["_rt"].update(status="antri", info="", macet_count=0,
+                      cooldown_count=0)
+    starts2, aksi2 = [], [0]
+
+    def post_cooldown(a, path, body=None):
+        starts2.append(path)
+        if len(starts2) >= eng.PENDING_MAX_COOLDOWN:
+            a["enabled"] = False
+        return {"ok": False, "code": "COOLDOWN", "wait_sec": 20}
+    e._post = post_cooldown
+    eng.ig.do_action = lambda act, target, a, proxy=None: (
+        aksi2.__setitem__(0, aksi2[0] + 1)
+        or {"status": "ok", "info": "follow OK"})
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 72, "target": "@y", "reward": 1},
+         "action": "follow"}]
+    e._jalan_isi(acc, e.generation)
+    cek("pending cooldown cap: parkir permanen, aksi nol",
+        len(starts2) == eng.PENDING_MAX_COOLDOWN and aksi2[0] == 0
+        and acc["pending_task"] is None and acc["claimed"] == []
+        and acc["blocked_tasks"].get("72", 0) > eng.time.time())
+
+# --- state korup: quarantine + backup + 0600 ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "accounts.json")
+    st = eng.Store(path)
+    mk_acc(st, "aman1")
+    st.save()
+    cek("state + backup mode 0600",
+        stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        and stat.S_IMODE(os.stat(path + ".bak").st_mode) == 0o600)
+    with open(path, "w") as f:
+        f.write("{korup bukan json")
+    os.chmod(path, 0o644)
+    st2 = eng.Store(path)
+    karantina = [x for x in os.listdir(td)
+                 if x.startswith("accounts.json.corrupt-")]
+    cek("state korup: quarantine 0600, pulih dari backup",
+        st2.find("aman1") is not None
+        and "korup" in st2.load_error
+        and "backup" in st2.load_error
+        and len(karantina) == 1
+        and stat.S_IMODE(os.stat(
+            os.path.join(td, karantina[0])).st_mode) == 0o600)
+    st2.save()
+    cek("save sesudah korup: file utama balik 0600",
+        stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        and eng.Store(path).find("aman1") is not None)
+    # korup dua-duanya: mulai kosong, tidak crash, tetap quarantine
+    for p in (path, path + ".bak"):
+        with open(p, "w") as f:
+            f.write("rusak")
+    st3 = eng.Store(path)
+    cek("state+backup korup: kosong + load_error, tidak crash",
+        len(st3.accounts) == 0 and "korup" in st3.load_error)
+    # wd-log korup ikut diquarantine
+    with open(os.path.join(td, "wd-log.json"), "w") as f:
+        f.write("rusak")
+    st4 = eng.Store(path)
+    cek("wd-log korup: quarantine, log kosong",
+        st4.wd_log == []
+        and any(x.startswith("wd-log.json.corrupt-")
+                for x in os.listdir(td)))
+    # parkir eksklusif saat load: yang berakhir paling akhir menang
+    now = time.time()
+    with open(path, "w") as f:
+        json.dump({"settings": {}, "accounts": [
+            {"nama": "park1", "sessionid": "s", "cookie_kd": "k",
+             "cookie_token": "t", "feedback_until": now + 1000,
+             "checkpoint_recheck_at": now + 2000},
+            {"nama": "park2", "sessionid": "s", "cookie_kd": "k",
+             "cookie_token": "t", "feedback_until": now + 2000,
+             "checkpoint_recheck_at": now + 1000}]}, f)
+    st5 = eng.Store(path)
+    cek("parkir eksklusif: suspend/feedback tidak dobel tab",
+        st5.find("park1")["feedback_until"] == 0
+        and st5.find("park1")["_rt"]["status"] == "SUSPEND"
+        and st5.find("park2")["checkpoint_recheck_at"] == 0
+        and st5.find("park2")["_rt"]["status"] == "FEEDBACK")
+
+# --- WD intent unknown: tidak submit ulang buta ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "wdunk", balance=0.50)
+    e = mk_engine(st)
+    keadaan = {"bal": 0.50}
+    e._get = lambda a, path, referer=None: {
+        "ok": True, "balance": keadaan["bal"],
+        "withdraw": {"addresses": {"usdt_bep20": {
+            "address": WALLET_API}}}}
+    posts = []
+    e._post = lambda a, path, body=None, referer=None: (
+        posts.append(body)
+        or {"ok": True, "withdrawalId": 99, "amount": body["amount"]})
+    now = eng.time.time()
+    acc.update(wd_armed=False, wd_error_time=0, wd_intent={
+        "key": "kunci-lama", "amount": 0.14,
+        "wallet_masked": eng.mask_wallet(WALLET_API),
+        "created_at": now, "status": "unknown"})
+    hasil = e._withdraw(acc)
+    cek("WD intent unknown segar: tidak submit ulang",
+        hasil["status"] == "unknown" and posts == []
+        and acc["wd_intent"]["key"] == "kunci-lama")
+    acc["wd_intent"].update(created_at=now - 7200,
+                            wallet_masked="...000000")
+    hasil = e._withdraw(acc)
+    cek("WD intent unknown wallet berubah: tidak submit baru",
+        hasil["status"] == "unknown" and posts == [])
+    # POST ambigu -> unknown; TIDAK retry walau cooldown lewat
+    # (dedupe key server belum terbukti)
+    acc.update(wd_intent=None, wd_armed=True, wd_error_time=0)
+
+    def post_putus(a, path, body=None, referer=None):
+        posts.append(body)
+        raise ConnectionError("timeout dummy")
+    e._post = post_putus
+    hasil = e._withdraw(acc)
+    kunci = posts[-1]["key"]
+    cek("WD POST ambigu: unknown, intent+key tersimpan",
+        hasil["status"] == "unknown" and len(posts) == 1
+        and acc["wd_intent"]["status"] == "unknown"
+        and acc["wd_intent"]["key"] == kunci and len(kunci) == 32
+        and acc["wd_armed"] is False)
+    hasil = e._withdraw(acc)
+    cek("WD unknown cooldown: tidak POST kedua",
+        hasil["status"] == "skip" and len(posts) == 1)
+    acc["wd_error_time"] = 0
+    acc["wd_intent"]["created_at"] = eng.time.time() - 7200
+    e._post = lambda a, path, body=None, referer=None: (
+        posts.append(body)
+        or {"ok": True, "repeated": True, "withdrawalId": 99,
+            "amount": body["amount"]})
+    hasil = e._withdraw(acc)
+    cek("WD unknown sesudah cooldown: tetap tidak POST ulang",
+        hasil["status"] == "unknown" and len(posts) == 1
+        and acc["wd_intent"]["key"] == kunci)
+    # balance turun di bawah intent: rekonsiliasi, intent bersih
+    keadaan["bal"] = 0.20
+    acc.update(wd_armed=False, wd_error_time=0, wd_intent={
+        "key": "kunci-basi", "amount": 0.50,
+        "wallet_masked": eng.mask_wallet(WALLET_API),
+        "created_at": eng.time.time() - 7200, "status": "unknown"})
+    hasil = e._withdraw(acc)
+    cek("WD balance turun: intent rekonsiliasi, submit sisa key baru",
+        hasil["status"] == "ok" and posts[-1]["amount"] == 0.20
+        and posts[-1]["key"] != "kunci-basi"
+        and acc["wd_intent"] is None)
+
+# --- dashboard: reauth / body / XSS / rate limit (stub handler) ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    mk_acc(st, "korban1")
+    mk_acc(st, "tetap1")
+    st.save()
+
+    class FakeDashEngine:
+        store = st
+        running = False
+
+        def stop_account(self, nama):
+            return f"{nama} berhenti."
+
+        def auto_wd_semua(self):
+            return "cek"
+
+        def delete_account(self, nama):
+            a = st.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            st.accounts.remove(a); st.save()
+            return f"Akun {a['nama']} dihapus."
+
+    Handler = dash.make_handler(FakeDashEngine(), "pw-test-123")
+    dash.SESSIONS["tok-test"] = {"csrf": "csrf-test",
+                                 "created": time.time()}
+
+    def req(path, body=None, raw=None, cookie="panel_session=tok-test",
+            content_length=None):
+        data = raw if raw is not None else json.dumps(
+            body or {}).encode()
+        h = object.__new__(Handler)
+        h.path = path
+        h.headers = {"Cookie": cookie,
+                     "Content-Length": str(
+                         len(data) if content_length is None
+                         else content_length)}
+        h.rfile = io.BytesIO(data)
+        h.wfile = io.BytesIO()
+        h.client_address = ("127.0.0.1", 1234)
+        h.requestline = f"POST {path} HTTP/1.1"
+        h.request_version = "HTTP/1.1"
+        h.close_connection = False
+        h._headers_buffer = []
+        h.do_POST()
+        out = h.wfile.getvalue().decode("utf-8", "ignore")
+        return int(out.split()[1]), out.split("\r\n\r\n", 1)[-1], out
+
+    def badan(**kw):
+        return {"csrf": "csrf-test", **kw}
+
+    kode, _, _ = req("/api/hapus", badan(username="korban1",
+                                         reauth_password="salah"))
+    cek("dashboard hapus reauth salah: 403, akun tetap",
+        kode == 403 and st.find("korban1") is not None)
+    kode, isi, _ = req("/api/export", badan(reauth_password=""))
+    cek("dashboard export tanpa reauth: 403, tidak bocor",
+        kode == 403 and "sessionid" not in isi)
+    kode, isi, _ = req("/api/settings", badan(wd_wallet=WALLET_DUMMY,
+                                              reauth_password="salah"))
+    cek("dashboard ganti wallet reauth salah: 403, wallet tetap",
+        kode == 403 and not st.settings.get("wd_wallet"))
+    kode, isi, _ = req("/api/settings", badan(
+        wd_wallet=WALLET_DUMMY, reauth_password="pw-test-123"))
+    cek("dashboard ganti wallet reauth benar: tersimpan, termasker",
+        kode == 200 and st.settings["wd_wallet"] == WALLET_DUMMY
+        and WALLET_DUMMY not in isi)
+    kode, _, _ = req("/api/hapus", badan(
+        username="korban1", reauth_password="pw-test-123"))
+    cek("dashboard hapus reauth benar: akun hilang",
+        kode == 200 and st.find("korban1") is None)
+    kode, isi, _ = req("/api/import", badan(
+        reauth_password="pw-test-123",
+        text=json.dumps({"accounts": [
+            {"nama": "<script>alert(1)</script>"}]})))
+    cek("dashboard import username XSS ditolak",
+        kode == 200 and "GAGAL" in isi and len(st.accounts) == 1
+        and not dash.valid_username("<script>alert(1)</script>")
+        and dash.validate_import_text(json.dumps(
+            {"accounts": [{"nama": "a/b"}]}))[2] != "")
+    cek("dashboard UI esc() buat nama/info/event",
+        "function esc(s)" in dash.DASH_HTML
+        and "esc(a.nama)" in dash.DASH_HTML
+        and "esc(a.info)" in dash.DASH_HTML
+        and "esc(e.text)" in dash.DASH_HTML)
+    kode, _, _ = req("/api/control", raw=b"x" * 10,
+                     content_length=10 ** 9)
+    cek("dashboard body kegedean: 413", kode == 413)
+    kode, _, _ = req("/api/control", raw=b"{}", content_length="abc")
+    cek("dashboard Content-Length invalid: 400", kode == 400)
+    kode, _, _ = req("/api/control", raw=b"bukan json")
+    cek("dashboard body bukan JSON: 400", kode == 400)
+    kode, _, _ = req("/api/control", raw=b"[1,2]")
+    cek("dashboard body JSON bukan object: 400", kode == 400)
+    kode, _, _ = req("/api/control", {"csrf": "salah",
+                                      "action": "stop"})
+    cek("dashboard csrf salah: 403", kode == 403)
+    kode, _, _ = req("/api/control", badan(action="stop"), cookie="")
+    cek("dashboard tanpa sesi: 401", kode == 401)
+    # rate limit login: per-IP + global, handler balas 429
+    simpan_fails = json.loads(json.dumps(dash.LOGIN_FAILS))
+    try:
+        dash.LOGIN_FAILS["ips"] = {}
+        dash.LOGIN_FAILS["global"] = [0, 0.0, 0.0]
+        t0 = time.time()
+        for _ in range(5):
+            dash._login_failed("1.2.3.4", now=t0)
+        cek("rate limit login per-IP sesudah 5 gagal",
+            dash._login_locked("1.2.3.4", now=t0) > 0
+            and dash._login_locked("5.6.7.8", now=t0) == 0)
+        dash._login_success("1.2.3.4")
+        cek("rate limit login: sukses membersihkan IP",
+            dash._login_locked("1.2.3.4", now=t0) == 0)
+        for i in range(20):
+            dash._login_failed(f"10.0.0.{i}", now=t0)
+        cek("rate limit login global sesudah 20 gagal",
+            dash._login_locked("9.9.9.9", now=t0) > 0)
+        kode, _, out = req("/login", raw=b"password=pw-test-123",
+                           cookie="")
+        cek("dashboard login terkunci: 429 + Retry-After",
+            kode == 429 and "Retry-After" in out)
+    finally:
+        dash.LOGIN_FAILS["ips"] = {
+            k: list(v) for k, v in simpan_fails["ips"].items()}
+        dash.LOGIN_FAILS["global"] = list(simpan_fails["global"])
+        dash.SESSIONS.pop("tok-test", None)
+
+# --- stop worker dulu sebelum delete/import ---
+JAM.reset()
+def worker_terblokir(e, acc):
+    mulai, lepas = threading.Event(), threading.Event()
+
+    def jalan(a, gen):
+        mulai.set()
+        lepas.wait(5)
+    e._jalan = jalan
+    e.running = True
+    with e.lock:
+        assert e._submit(acc)
+    assert mulai.wait(2)
+    return lepas
+
+
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "hapus1")
+    e = mk_engine(st)
+    lepas = worker_terblokir(e, acc)
+    hasil = []
+    t = threading.Thread(
+        target=lambda: hasil.append(e.delete_account("hapus1")))
+    t.start()
+    t.join(0.3)
+    cek("delete menunggu worker berhenti, akun belum hilang",
+        t.is_alive() and st.find("hapus1") is not None
+        and "hapus1" in e.deleting)
+    lepas.set()
+    t.join(5)
+    cek("delete selesai sesudah worker keluar",
+        not t.is_alive() and st.find("hapus1") is None
+        and "hapus1" not in e.deleting
+        and hasil and "dihapus" in hasil[0])
+    # import mengganti akun yang workernya hidup: sama, ditunggu
+    acc = mk_acc(st, "impor1", sessionid="sesi-lama")
+    lepas = worker_terblokir(e, acc)
+    hasil = []
+    teks = json.dumps({"accounts": [{
+        "nama": "impor1", "sessionid": "sesi-baru",
+        "cookie_kd": "k", "cookie_token": "t"}]})
+    t = threading.Thread(
+        target=lambda: hasil.append(st.import_json(teks)))
+    t.start()
+    t.join(0.3)
+    cek("import menunggu worker berhenti, sesi lama belum tertimpa",
+        t.is_alive() and st.find("impor1")["sessionid"] == "sesi-lama"
+        and "impor1" in e.deleting)
+    lepas.set()
+    t.join(5)
+    cek("import selesai sesudah worker keluar, sesi baru masuk",
+        not t.is_alive() and hasil == [(0, 1)]
+        and st.find("impor1")["sessionid"] == "sesi-baru"
+        and "impor1" not in e.deleting)
+    # timeout: batal, akun tetap, tetap terblokir dari kerja baru
+    acc = st.find("impor1")
+    lepas = worker_terblokir(e, acc)
+    try:
+        e._stop_workers_for(["impor1"], timeout=0.2)
+        cek("stop worker timeout: batal + akun tetap terblokir", False)
+    except TimeoutError:
+        cek("stop worker timeout: batal + akun tetap terblokir",
+            st.find("impor1") is not None
+            and "impor1" in e.deleting
+            and e._submit(acc) is False)
+    lepas.set()
+    for _ in range(100):
+        if "impor1" not in e.threads:
+            break
+        time.sleep(0.01)
+    for _ in range(200):
+        if "impor1" not in e.deleting:
+            break
+        time.sleep(0.01)
+    cek("sesudah worker keluar: blokir dilepas watcher",
+        "impor1" not in e.deleting)
+
+
+# --- fix re-review Yus: save fallback, import sesi username,
+# replace guard, timeout deleting auto-lepas ---
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "save1", sessionid="sesi-aman")
+    st.save()
+    isi_lama = open(st.path).read()
+    # snapshot selalu gagal (dict berubah saat deepcopy)
+    import copy as _copy
+    _dc_asli = eng.copy.deepcopy
+    def _dc_gagal(x):
+        raise RuntimeError("dictionary changed size")
+    eng.copy.deepcopy = _dc_gagal
+    try:
+        try:
+            st.save()
+            cek("save snapshot gagal: abort, bukan accounts kosong",
+                False)
+        except RuntimeError:
+            cek("save snapshot gagal: abort, bukan accounts kosong",
+                open(st.path).read() == isi_lama
+                and open(st.path + ".bak").read() == isi_lama)
+    finally:
+        eng.copy.deepcopy = _dc_asli
+
+    # import sesi username lain ditolak, sesi lama utuh
+    e = mk_engine(st)
+    _cek_asli = dash.ig.check_account
+    dash.ig.check_account = lambda a, proxy=None: {
+        "status": "aktif", "username": "orangLain9"}
+    try:
+        msg = dash.import_sesi(e, {
+            "username": "save1", "cookie": "",
+            "text": json.dumps({"authorization_data": {
+                "sessionid": "sesi-orang", "ds_user_id": 999}})})
+    finally:
+        dash.ig.check_account = _cek_asli
+    cek("import sesi username beda ditolak, sesi lama utuh",
+        "GAGAL" in msg and "orangLain9" in msg
+        and acc["sessionid"] == "sesi-aman")
+    # username di file beda: ditolak tanpa cek jaringan
+    msg = dash.import_sesi(e, {
+        "username": "save1", "cookie": "",
+        "text": json.dumps({"username": "orangLain9",
+            "authorization_data": {"sessionid": "sesi-orang"}})})
+    cek("import sesi username file beda ditolak",
+        "GAGAL" in msg and acc["sessionid"] == "sesi-aman")
+    # belum terverifikasi (macet): ditolak, sesi lama utuh
+    dash.ig.check_account = lambda a, proxy=None: {
+        "status": "macet", "username": ""}
+    try:
+        msg = dash.import_sesi(e, {
+            "username": "save1", "cookie": "",
+            "text": json.dumps({"authorization_data": {
+                "sessionid": "sesi-baru2"}})})
+    finally:
+        dash.ig.check_account = _cek_asli
+    cek("import sesi belum terverifikasi ditolak",
+        "belum terverifikasi" in msg
+        and acc["sessionid"] == "sesi-aman")
+
+    # replace_guard: worker hidup ditunggu, blokir lepas sesudah
+    lepas = worker_terblokir(e, acc)
+    hasil = []
+    def _guard():
+        with e.replace_guard("save1"):
+            hasil.append("save1" in e.deleting)
+    t = threading.Thread(target=_guard); t.start(); t.join(0.3)
+    cek("replace_guard menunggu worker keluar",
+        t.is_alive() and hasil == [])
+    lepas.set(); t.join(5)
+    cek("replace_guard selesai + blokir lepas",
+        hasil == [True] and "save1" not in e.deleting)
+
+    # timeout deleting: watcher melepas otomatis saat worker keluar
+    lepas = worker_terblokir(e, acc)
+    try:
+        e._stop_workers_for(["save1"], timeout=0.2)
+    except TimeoutError:
+        pass
+    cek("timeout: akun terblokir sementara",
+        "save1" in e.deleting)
+    lepas.set()
+    for _ in range(200):
+        if "save1" not in e.deleting:
+            break
+        time.sleep(0.01)
+    cek("timeout: blokir auto-lepas sesudah worker keluar",
+        "save1" not in e.deleting)
+
+
+# --- v3 sisa re-review: kapitalisasi, token deleting, proxy
+#     impor, reauth rate-limit, password bytes, sesi dashboard ---
+JAM.reset()
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "SaveCase1")
+    e = mk_engine(st)
+    # strip proxy dari session JSON + normalize + export
+    sesi_p = eng.parse_session_json(json.dumps({
+        "proxy": "http://user:rahasia@host:1234",
+        "authorization_data": {"sessionid": "s1"}}))
+    acc["settings"] = {"proxy": "http://user:rahasia@host:1234",
+                       "uuids": {}}
+    cek("proxy sesi impor dibuang (parse+export)",
+        "proxy" not in sesi_p["settings"]
+        and "rahasia" not in st.export_json())
+    cek("proxy settings normalize dibuang",
+        "proxy" not in eng.normalize_account(
+            {"nama": "x1", "settings": {"proxy": "http://a:b@c"}})
+        ["settings"])
+    # kapitalisasi: guard nama beda kapital tetap blokir canonical
+    with e.replace_guard("savecase1"):
+        cek("guard kapitalisasi: canonical terblokir",
+            "SaveCase1" in e.deleting)
+    cek("guard kapitalisasi: blokir lepas sesudahnya",
+        "SaveCase1" not in e.deleting)
+    # token: watcher/forget lama tidak melepas blokir baru
+    tok_lama = e._stop_workers_for(["SAVECASE1"])["SaveCase1"]
+    tok_baru = e._stop_workers_for(["savecase1"])["SaveCase1"]
+    e._forget_account("SaveCase1", tok_lama)
+    cek("token deleting: forget lama tidak melepas blokir baru",
+        "SaveCase1" in e.deleting)
+    e._forget_account("SaveCase1", tok_baru)
+    cek("token deleting: forget pemilik melepas",
+        "SaveCase1" not in e.deleting)
+    # mutex replace bersamaan ditolak bersih
+    masuk = threading.Event(); lepas2 = threading.Event()
+    def _tahan():
+        with e.replace_guard("SaveCase1"):
+            masuk.set(); lepas2.wait(5)
+    t = threading.Thread(target=_tahan); t.start(); masuk.wait(5)
+    try:
+        with e.replace_guard("savecase1"):
+            mutex_ok = False
+    except TimeoutError:
+        mutex_ok = True
+    lepas2.set(); t.join(5)
+    cek("replace bersamaan: kedua ditolak, bukan balapan", mutex_ok)
+    # import gagal save: rollback + blokir deleting lepas
+    st.save()
+    isi = st.export_json()
+    _save_asli = st.save
+    st.save = lambda: (_ for _ in ()).throw(OSError("disk dummy"))
+    try:
+        st.import_json(isi)
+        import_ok = False
+    except OSError:
+        import_ok = True
+    finally:
+        st.save = _save_asli
+    cek("import gagal save: rollback, deleting tidak macet",
+        import_ok and st.find("SaveCase1") is not None
+        and "SaveCase1" not in e.deleting)
+    # hapus timeout bersih (worker hidup tidak berhenti)
+    lepas3 = worker_terblokir(e, acc)
+    _stop_asli = e._stop_workers_for
+    e._stop_workers_for = lambda names, timeout=0.2: \
+        _stop_asli(names, timeout=0.2)
+    try:
+        msg = e.delete_account("savecase1")
+    finally:
+        e._stop_workers_for = _stop_asli
+    cek("hapus timeout: pesan bersih, akun tetap ada",
+        msg.startswith("GAGAL hapus") and st.find("SaveCase1")
+        is not None)
+    lepas3.set()
+    for _ in range(200):
+        if "SaveCase1" not in e.deleting:
+            break
+        time.sleep(0.01)
+    cek("hapus timeout: blokir auto-lepas token watcher",
+        "SaveCase1" not in e.deleting)
+    # password bytes UTF-8 + reauth rate limit
+    cek("password non-ASCII bytes",
+        dash._password_ok("pässwörd-ü", "pässwörd-ü")
+        and not dash._password_ok("pässwörd-ü", "lain")
+        and not dash._password_ok(None, "x"))
+    dash.REAUTH_FAILS.clear()
+    for _ in range(5):
+        dash._reauth_failed("1.2.3.4")
+    cek("reauth rate-limit sesudah 5 gagal",
+        dash._reauth_locked("1.2.3.4") > 0
+        and dash._reauth_locked("5.6.7.8") == 0)
+    dash._reauth_success("1.2.3.4")
+    cek("reauth sukses reset lockout",
+        dash._reauth_locked("1.2.3.4") == 0)
+    # exception target/proxy/transport = macet, bukan parkir
+    cek("exception target/proxy/transport macet",
+        all(igmod._classify_error(n, "x") == "macet" for n in (
+            "UserNotFound", "MediaNotFound", "ClientProxyError",
+            "ConnectTimeout", "SSLError")))
+
+
+
+
+# --- v4 blocker: guard timeout, import tanpa username, mutex
+#     delete/import token, pending like invalid, proxy, logout ---
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = mk_acc(st, "v4acc1", sessionid="sesi-lama")
+    e = mk_engine(st)
+    # 1. replace_guard timeout: blokir TIDAK lepas saat worker hidup
+    lepas = worker_terblokir(e, acc)
+    _stop_asli = e._stop_workers_for
+    e._stop_workers_for = lambda names, timeout=0.2: \
+        _stop_asli(names, timeout=0.2)
+    try:
+        try:
+            with e.replace_guard("v4acc1"):
+                guard_timeout_ok = False
+        except TimeoutError:
+            guard_timeout_ok = "v4acc1" in e.deleting
+    finally:
+        e._stop_workers_for = _stop_asli
+    cek("replace_guard timeout: blokir tetap, worker hidup",
+        guard_timeout_ok and e._submit(acc) is False)
+    lepas.set()
+    for _ in range(200):
+        if "v4acc1" not in e.deleting:
+            break
+        time.sleep(0.01)
+    cek("replace_guard timeout: watcher lepas sesudah keluar",
+        "v4acc1" not in e.deleting)
+    # forget tanpa token tidak melepas blokir siapa pun
+    tok = e._stop_workers_for(["v4acc1"])["v4acc1"]
+    e._forget_account("v4acc1")
+    cek("forget tanpa token: blokir tetap", "v4acc1" in e.deleting)
+    e._forget_account("v4acc1", tok)
+    cek("forget dengan token pemilik: lepas",
+        "v4acc1" not in e.deleting)
+    # 3. mutex cover delete/import: replace dipegang -> ditolak
+    masuk = threading.Event(); bebas = threading.Event()
+    def _tahan_v4():
+        with e.replace_guard("v4acc1"):
+            masuk.set(); bebas.wait(5)
+    t = threading.Thread(target=_tahan_v4); t.start()
+    masuk.wait(5)
+    msg_del = e.delete_account("v4acc1")
+    try:
+        st.import_json(json.dumps({"accounts": [{
+            "nama": "v4acc1", "sessionid": "x",
+            "cookie_kd": "k", "cookie_token": "t"}]}))
+        import_mutex_ok = False
+    except TimeoutError:
+        import_mutex_ok = True
+    bebas.set(); t.join(5)
+    cek("mutex: delete saat replace jalan ditolak bersih",
+        msg_del.startswith("GAGAL hapus")
+        and st.find("v4acc1") is not None)
+    cek("mutex: import saat replace jalan ditolak bersih",
+        import_mutex_ok and acc["sessionid"] == "sesi-lama")
+    # 2. import sesi tanpa username/filename: guard dari isi JSON
+    lepas = worker_terblokir(e, acc)
+    hasil = []
+    dash.ig.check_account = lambda a, proxy=None: {
+        "status": "aktif", "username": "v4acc1"}
+    try:
+        t = threading.Thread(target=lambda: hasil.append(
+            dash.import_sesi(e, {"username": "", "filename": "",
+                "cookie": "", "text": json.dumps({
+                    "username": "v4acc1",
+                    "authorization_data": {
+                        "sessionid": "sesi-baru-v4"}})})))
+        t.start(); t.join(0.3)
+        cek("import sesi tanpa username: worker ditunggu guard",
+            t.is_alive() and acc["sessionid"] == "sesi-lama"
+            and "v4acc1" in e.deleting)
+        lepas.set(); t.join(5)
+    finally:
+        dash.ig.check_account = _cek_asli
+    cek("import sesi tanpa username: selesai sesudah guard",
+        hasil and "tersimpan" in hasil[0]
+        and acc["sessionid"] == "sesi-baru-v4"
+        and "v4acc1" not in e.deleting)
+    # 4. pending like invalid diparkir, tidak macet permanen
+    acc["pending_task"] = {
+        "row": {"id": 424242, "target": "username.polus"},
+        "action": "like", "target": "username.polus",
+        "attempt": 0, "cooldown_attempt": 0,
+        "claimed_at": time.time(), "next_retry_at": 0}
+    cek("pending like invalid: dibuang+parkir saat prune",
+        e._prune_claimed(acc) is None
+        and acc["pending_task"] is None
+        and "424242" in str(acc.get("blocked_tasks")))
+    # non-blocker: proxy murni rotasi, feedback tetap tidak
+    cek("proxy error murni: rotasi IP",
+        eng.perlu_ganti_ip("ProxyError: tunnel connection failed")
+        and eng.perlu_ganti_ip("407 Proxy Authentication Required")
+        and not eng.perlu_ganti_ip(
+            "FeedbackRequired proxy error temporarily blocked"))
+    cek("tombol logout ada di UI",
+        'data-act="logout"' in dash.DASH_HTML
+        and "async function logout" in dash.DASH_HTML)
+
+# --- v5: daftar seluruhnya like invalid = tidak busy loop ---
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "accounts.json")
+    st = eng.Store(path)
+    acc = eng.normalize_account({"nama": "v5acc", "sessionid": "s",
+        "cookie_kd": "k", "cookie_token": "t", "account_id": 5})
+    acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc); st.save()
+    e = eng.Engine(st, lambda t: None)
+    rows = [{"id": 900 + i, "target": f"username{i}.polos",
+             "reward": 10 - i, "action": "like", "left": 9999}
+            for i in range(6)]
+    e._ambil_rows = lambda a, action, page=1: \
+        rows if action == "like" and page == 1 else []
+    hasil = e._ambil_tugas(acc)
+    cek("semua like invalid: kosong (caller istirahat 60s)",
+        hasil == [])
+    cek("semua like invalid: semua id diblokir persisten",
+        all(str(900 + i) in acc["blocked_tasks"] for i in range(6))
+        and all(str(900 + i) in
+                eng.Store(path).accounts[0]["blocked_tasks"]
+                for i in range(6)))
+    cek("semua like invalid: ambil ulang tetap kosong",
+        e._ambil_tugas(acc) == [])
+    rows.append({"id": 999, "reward": 1, "action": "like",
+                 "left": 9999,
+                 "target": "https://www.instagram.com/p/ABC123xyz/"})
+    cek("like invalid+valid: hanya valid yang lolos",
+        [t["row"]["id"] for t in e._ambil_tugas(acc)] == [999])
 
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")

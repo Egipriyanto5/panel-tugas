@@ -316,7 +316,38 @@ akun TIDAK bisa diakses lewat dashboard.
   kamu sendiri (atau chat bot Telegram kamu, yang langsung menghapus
   pesannya). Jangan tempel di chat lain, termasuk chat dengan Muse.
 - Token bot dan password dashboard hanya di file `.env` di VPS kamu.
-- Dashboard web: password kuat, jangan bagikan link + password-nya.
+- Dashboard web: password kuat (installer minta minimal 12 karakter),
+  jangan bagikan link + password-nya. Login salah berulang dikunci
+  otomatis per IP + global (backoff).
+- **HTTP tidak terenkripsi — risiko diterima pemilik (keputusan Egi, 25 Des 2026: tetap HTTP publik).** Default dashboard terbuka di
+  `http://IP-VPS:18081` biar gampang diakses, tapi password, cookie
+  sesi, dan isi form bisa disadap di jalur jaringan. Pilihan aman,
+  urut dari paling gampang:
+  1. **SSH tunnel** (tanpa domain): isi `DASHBOARD_BIND=127.0.0.1`
+     di `.env`, restart, tutup port 18081 di firewall, lalu dari
+     komputer/HP: `ssh -L 18081:127.0.0.1:18081 user@IP-VPS` dan
+     buka `http://127.0.0.1:18081`.
+  2. **Tailscale/VPN**: sama, `DASHBOARD_BIND=127.0.0.1` atau bind
+     ke IP Tailscale VPS, akses lewat jaringan privat saja.
+  3. **HTTPS reverse proxy** (punya domain): `DASHBOARD_BIND=127.0.0.1`,
+     `DASHBOARD_TRUST_PROXY=1`, proxy (Caddy/Nginx) meneruskan
+     `https://domain-kamu` ke `127.0.0.1:18081` dengan header
+     `X-Forwarded-Proto: https`. Cookie sesi otomatis jadi `Secure`.
+     `DASHBOARD_TRUST_PROXY=1` hanya kalau proxy itu punyamu sendiri.
+  Selama masih HTTP publik, batasi port 18081 di firewall ke IP kamu
+  saja kalau bisa.
+
+- Sesi dashboard: kedaluwarsa absolut 7 hari, idle 12 jam,
+  maks 5 sesi (yang tertua dicabut), logout POST+CSRF.
+  Re-auth export/import/hapus/wallet dikunci berulang salah
+  (rate-limit per IP), password dibandingkan sebagai bytes UTF-8.
+- Import session JSON/backup: proxy bawaan file dibuang, yang
+  dipakai hanya proxy panel. Target like username polos ditolak
+  (bukan shortcode). WD status unknown tidak pernah di-submit
+  ulang (dedupe key server belum terbukti); bersih lewat
+  rekonsiliasi balance saja.
+- Aksi sensitif di dashboard (export/import semua akun, hapus akun,
+  ganti wallet override) minta password dashboard ulang.
 - Data akun tersimpan di folder `data/accounts.json` di VPS. Backup folder
   itu kalau pindah VPS, atau pakai `/export` lalu import di tempat baru.
 - Semua akun keluar dari 1 IP VPS. Jangan jalankan akun yang sama di HP
@@ -333,3 +364,7 @@ akun TIDAK bisa diakses lewat dashboard.
 - Lihat log: `docker compose logs -f` atau `journalctl -u panel-tugas -f`.
 - Akun macet terus: lihat tulisan alasannya di `/status`.
 - Update bot: ganti file, restart. Folder `data/` jangan dihapus.
+- Docker error permission di `data/`: container jalan non-root
+  (uid 10001), jalankan `sudo chown -R 10001:10001 data` lalu
+  `docker compose up -d` lagi. Installer 1 perintah sudah
+  melakukan ini otomatis.
